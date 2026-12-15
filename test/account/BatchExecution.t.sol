@@ -220,6 +220,60 @@ contract BatchExecutionTest is Test {
         assertEq(_readNonce(), 2);
     }
 
+    function test_BatchCanUpdateSessionSpendingLimits() public {
+        BatchTarget target = new BatchTarget();
+        Vm.Wallet memory sessionKey = vm.createWallet("batch-update-session-limits");
+        VerbExecutor.BatchCall[] memory registrationCalls = new VerbExecutor.BatchCall[](1);
+        registrationCalls[0] = _batchCall(authority.addr, 0, _registrationCallData(sessionKey.addr, address(target)));
+        _executeBatch(registrationCalls, 0);
+
+        bytes memory updateData =
+            abi.encodeCall(VerbExecutor.updateSessionSpendingLimits, (sessionKey.addr, 0.25 ether, 1 ether));
+        VerbExecutor.BatchCall[] memory updateCalls = new VerbExecutor.BatchCall[](1);
+        updateCalls[0] = _batchCall(authority.addr, 0, updateData);
+        bytes[] memory results = _executeBatch(updateCalls, 1);
+
+        assertEq(results.length, 1);
+        assertEq(results[0].length, 0);
+        VerbExecutor.SessionPolicy memory policy = _readPolicy(sessionKey.addr);
+        assertEq(policy.maxValuePerTransaction, 0.25 ether);
+        assertEq(policy.maxCumulativeValue, 1 ether);
+        assertEq(policy.spent, 0);
+        assertEq(policy.nonce, 1);
+        assertEq(_readNonce(), 2);
+
+        _expectDirectUnauthorizedManagement(updateData);
+        assertEq(_readPolicy(sessionKey.addr).nonce, 1);
+        assertEq(_readNonce(), 2);
+    }
+
+    function test_LaterBatchFailureRollsBackSpendingLimitUpdateAndNonce() public {
+        BatchTarget target = new BatchTarget();
+        BatchTarget revertingTarget = new BatchTarget();
+        Vm.Wallet memory sessionKey = vm.createWallet("batch-update-rollback-session");
+        VerbExecutor.BatchCall[] memory registrationCalls = new VerbExecutor.BatchCall[](1);
+        registrationCalls[0] = _batchCall(authority.addr, 0, _registrationCallData(sessionKey.addr, address(target)));
+        _executeBatch(registrationCalls, 0);
+
+        bytes memory updateData =
+            abi.encodeCall(VerbExecutor.updateSessionSpendingLimits, (sessionKey.addr, 0.25 ether, 1 ether));
+        VerbExecutor.BatchCall[] memory calls = new VerbExecutor.BatchCall[](2);
+        calls[0] = _batchCall(authority.addr, 0, updateData);
+        calls[1] = _batchCall(address(revertingTarget), 0, abi.encodeCall(BatchTarget.fail, (97)));
+        bytes memory executionCall = _signedBatchCall(calls, 1);
+
+        vm.expectRevert(abi.encodeWithSelector(BatchTarget.BatchTargetFailure.selector, 97));
+        _call(authority.addr, executionCall);
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy(sessionKey.addr);
+        assertEq(policy.maxValuePerTransaction, 0.5 ether);
+        assertEq(policy.maxCumulativeValue, 2 ether);
+        assertEq(policy.spent, 0);
+        assertEq(policy.nonce, 0);
+        assertEq(_readNonce(), 1);
+        _expectDirectUnauthorizedManagement(updateData);
+    }
+
     function test_BatchManagementCallCanBeFollowedByNormalCall() public {
         BatchTarget target = new BatchTarget();
         Vm.Wallet memory sessionKey = vm.createWallet("batch-management-and-call");

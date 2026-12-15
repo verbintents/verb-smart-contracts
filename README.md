@@ -209,7 +209,7 @@ The current test suite validates:
 - Owner-authorized atomic batches, including EIP-712 field binding, ordered return data, rollback, and reentrancy.
 - Session ERC-20 approval rejection, existing-allowance use through `transferFrom`, and the limits of direct ETH spending accounting.
 
-**Current test status:** 111 tests passed, 0 failed, 0 skipped.
+**Current test status:** 121 tests passed, 0 failed, 0 skipped.
 
 ### Test Organization for Upcoming Work
 
@@ -302,6 +302,14 @@ Foundry tests cover successful ETH and ERC-20 batches, multiple targets and orde
 `executeSessionAuthorized()` rejects the standard `approve(address,uint256)` selector with `SessionERC20ApprovalUnsupported` for every registered session target, before consuming a session nonce or updating direct-ETH spending. This is a selector-based restriction, not a check that the target is an ERC-20 contract; it can also reject a non-token function with the same selector. It prevents a session from using a direct standard token approval call to create a persistent allowance that could survive session revocation. It applies only to session-authorized calls; owner-authorized calls, single-call ERC-20 transfers, and owner-authorized batches are unchanged.
 
 This is deliberately narrow, not a general protection against indirect token movement. It does not reject `transferFrom`, nonstandard approval selectors, permit mechanisms, pre-existing allowances, or indirect token movement through protocol calls or other permitted contracts. ETH spending limits still account only for the signed native `value`; they do not measure token amounts or arbitrary protocol effects. Tests demonstrate both the rejected direct approval and an external/permitted spender using a pre-existing owner-granted allowance. Review token allowances independently and grant session targets only the authority the owner intends.
+
+### Day 25 — Session ETH Spending-Limit Updates
+
+The owner can update an existing, non-revoked session's `maxValuePerTransaction` and `maxCumulativeValue` through either `executeAuthorized()` or `executeBatchAuthorized()`. The update is an owner-only management call protected by the same exact-calldata self-call authorization guard as session registration and revocation. Direct calls and session-authorized attempts are rejected.
+
+Both limits must be nonzero, the per-transaction limit cannot exceed the cumulative limit, and the new cumulative limit cannot be below the session's already-spent ETH. An update preserves `spent` and increments that session's nonce exactly once, invalidating previously signed but unused session authorizations without changing the session EIP-712 format. An exhausted session nonce prevents the update. A successful outer single authorization or batch still consumes its usual one owner nonce; a failed management call or later batch call reverts all corresponding changes.
+
+These are direct native-ETH limits only. They do not measure ERC-20 amounts, existing allowances, `transferFrom`, nonstandard approvals, permit flows, or indirect protocol effects. The session `approve(address,uint256)` restriction remains selector-based and does not provide generic token-spending protection.
 
 ## Development Status
 

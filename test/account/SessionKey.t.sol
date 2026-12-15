@@ -85,6 +85,23 @@ abstract contract SessionKeyTestBase is Test {
         );
     }
 
+    function _spendingLimitUpdateCallData(address sessionKey, uint256 maxPerTransaction, uint256 maxCumulative)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return abi.encodeCall(VerbExecutor.updateSessionSpendingLimits, (sessionKey, maxPerTransaction, maxCumulative));
+    }
+
+    function _updateSpendingLimits(
+        Vm.Wallet memory owner,
+        address sessionKey,
+        uint256 maxPerTransaction,
+        uint256 maxCumulative
+    ) internal {
+        _ownerAuthorizeSelfCall(owner, _spendingLimitUpdateCallData(sessionKey, maxPerTransaction, maxCumulative));
+    }
+
     function _expectOwnerSelfCallFailure(Vm.Wallet memory owner, bytes memory selfCallData, bytes memory expectedRevert)
         internal
     {
@@ -724,12 +741,23 @@ contract SessionKeyExecutionPolicyTest is SessionKeyTestBase {
         Vm.Wallet memory owner = _newOwner("session-management-owner");
         Vm.Wallet memory registerSession = vm.createWallet("session-register-attempt");
         Vm.Wallet memory revokeSession = vm.createWallet("session-revoke-attempt");
+        Vm.Wallet memory updateSession = vm.createWallet("session-update-attempt");
         SessionTargetHarness target = new SessionTargetHarness();
         _register(
             owner,
             registerSession.addr,
             owner.addr,
             VerbExecutor.registerSessionKey.selector,
+            0,
+            type(uint256).max,
+            1 ether,
+            2 ether
+        );
+        _register(
+            owner,
+            updateSession.addr,
+            owner.addr,
+            VerbExecutor.updateSessionSpendingLimits.selector,
             0,
             type(uint256).max,
             1 ether,
@@ -767,10 +795,16 @@ contract SessionKeyExecutionPolicyTest is SessionKeyTestBase {
         vm.expectRevert(VerbExecutor.SessionManagementCallNotAllowed.selector);
         _executeSession(owner.addr, revokeSession.addr, owner.addr, 0, revokeData, 0, revokeSignature);
 
+        bytes memory updateData = _spendingLimitUpdateCallData(registerSession.addr, 0.5 ether, 1 ether);
+        bytes memory updateSignature = _sessionSignature(owner.addr, updateSession, owner.addr, 0, updateData, 0);
+        vm.expectRevert(VerbExecutor.SessionManagementCallNotAllowed.selector);
+        _executeSession(owner.addr, updateSession.addr, owner.addr, 0, updateData, 0, updateSignature);
+
         assertFalse(_readPolicy(owner.addr, address(target)).exists);
         assertFalse(_readPolicy(owner.addr, registerSession.addr).revoked);
         assertEq(_readPolicy(owner.addr, registerSession.addr).nonce, 0);
         assertEq(_readPolicy(owner.addr, revokeSession.addr).nonce, 0);
+        assertEq(_readPolicy(owner.addr, updateSession.addr).nonce, 0);
     }
 
     function test_SessionCannotInvokeOwnerExecutionWithoutOwnerSignature() public {
@@ -810,6 +844,253 @@ contract SessionKeyExecutionPolicyTest is SessionKeyTestBase {
     ) private returns (bytes memory signature) {
         _registerStandard(owner, sessionKey, target, SessionTargetHarness.recordValue.selector);
         signature = _sessionSignature(owner.addr, sessionKey, target, value, data, 0);
+    }
+}
+
+contract SessionSpendingLimitUpdateTest is SessionKeyTestBase {
+    bytes32 private constant SESSION_STORAGE_SLOT = keccak256("verb.storage.VerbExecutor.session.v1");
+
+    function test_OwnerUpdatesLimitsPreservingSpentAndIncrementingSessionNonceOnce() public {
+        Vm.Wallet memory owner = _newOwner("limit-update-owner");
+        Vm.Wallet memory sessionKey = vm.createWallet("limit-update-session");
+        SessionTargetHarness target = new SessionTargetHarness();
+        _registerStandard(owner, sessionKey, address(target));
+
+        bytes memory data = abi.encodeCall(SessionTargetHarness.recordValue, (1));
+        _executeSession(
+            owner.addr,
+            sessionKey.addr,
+            address(target),
+            0.3 ether,
+            data,
+            0,
+            _sessionSignature(owner.addr, sessionKey, address(target), 0.3 ether, data, 0)
+        );
+
+        VerbExecutor.SessionPolicy memory beforeUpdate = _readPolicy(owner.addr, sessionKey.addr);
+        assertEq(beforeUpdate.spent, 0.3 ether);
+        assertEq(beforeUpdate.nonce, 1);
+        _updateSpendingLimits(owner, sessionKey.addr, 0.7 ether, 1.5 ether);
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy(owner.addr, sessionKey.addr);
+        assertEq(policy.maxValuePerTransaction, 0.7 ether);
+        assertEq(policy.maxCumulativeValue, 1.5 ether);
+        assertEq(policy.spent, 0.3 ether);
+        assertEq(policy.nonce, 2);
+        assertEq(_readOwnerNonce(owner.addr), 2);
+    }
+
+    function test_PreviouslySignedUnusedAuthorizationFailsAfterLimitUpdate() public {
+        Vm.Wallet memory owner = _newOwner("limit-invalidate-owner");
+        Vm.Wallet memory sessionKey = vm.createWallet("limit-invalidate-session");
+        SessionTargetHarness target = new SessionTargetHarness();
+        _registerStandard(owner, sessionKey, address(target));
+        bytes memory data = abi.encodeCall(SessionTargetHarness.recordValue, (2));
+        bytes memory oldSignature = _sessionSignature(owner.addr, sessionKey, address(target), 0.2 ether, data, 0);
+
+        _updateSpendingLimits(owner, sessionKey.addr, 0.5 ether, 1.5 ether);
+
+        vm.expectRevert(abi.encodeWithSelector(VerbExecutor.SessionNonceMismatch.selector, 0, 1));
+        _executeSession(owner.addr, sessionKey.addr, address(target), 0.2 ether, data, 0, oldSignature);
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy(owner.addr, sessionKey.addr);
+        assertEq(policy.nonce, 1);
+        assertEq(policy.spent, 0);
+        assertEq(target.callCount(), 0);
+        assertEq(_readOwnerNonce(owner.addr), 2);
+    }
+
+    function test_UpdatedLimitsAreEnforcedForSubsequentSessionExecutions() public {
+        Vm.Wallet memory owner = _newOwner("limit-enforcement-owner");
+        Vm.Wallet memory sessionKey = vm.createWallet("limit-enforcement-session");
+        SessionTargetHarness target = new SessionTargetHarness();
+        _register(
+            owner,
+            sessionKey.addr,
+            address(target),
+            SessionTargetHarness.recordValue.selector,
+            0,
+            type(uint256).max,
+            0.6 ether,
+            1.5 ether
+        );
+        bytes memory data = abi.encodeCall(SessionTargetHarness.recordValue, (3));
+        _executeSession(
+            owner.addr,
+            sessionKey.addr,
+            address(target),
+            0.3 ether,
+            data,
+            0,
+            _sessionSignature(owner.addr, sessionKey, address(target), 0.3 ether, data, 0)
+        );
+        _updateSpendingLimits(owner, sessionKey.addr, 0.2 ether, 0.5 ether);
+
+        bytes memory overPerTransactionSignature =
+            _sessionSignature(owner.addr, sessionKey, address(target), 0.21 ether, data, 2);
+        vm.expectRevert(
+            abi.encodeWithSelector(VerbExecutor.SessionPerTransactionLimitExceeded.selector, 0.21 ether, 0.2 ether)
+        );
+        _executeSession(owner.addr, sessionKey.addr, address(target), 0.21 ether, data, 2, overPerTransactionSignature);
+
+        _executeSession(
+            owner.addr,
+            sessionKey.addr,
+            address(target),
+            0.2 ether,
+            data,
+            2,
+            _sessionSignature(owner.addr, sessionKey, address(target), 0.2 ether, data, 2)
+        );
+        bytes memory overCumulativeSignature =
+            _sessionSignature(owner.addr, sessionKey, address(target), 0.01 ether, data, 3);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                VerbExecutor.SessionCumulativeLimitExceeded.selector, 0.01 ether, 0.5 ether, 0.5 ether
+            )
+        );
+        _executeSession(owner.addr, sessionKey.addr, address(target), 0.01 ether, data, 3, overCumulativeSignature);
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy(owner.addr, sessionKey.addr);
+        assertEq(policy.nonce, 3);
+        assertEq(policy.spent, 0.5 ether);
+        assertEq(target.callCount(), 2);
+    }
+
+    function test_InvalidSpendingLimitUpdatesAreRejected() public {
+        Vm.Wallet memory owner = _newOwner("invalid-limit-update-owner");
+        Vm.Wallet memory sessionKey = vm.createWallet("invalid-limit-update-session");
+        SessionTargetHarness target = new SessionTargetHarness();
+        _registerStandard(owner, sessionKey, address(target));
+
+        _expectOwnerSelfCallFailure(
+            owner,
+            _spendingLimitUpdateCallData(sessionKey.addr, 0, 1 ether),
+            abi.encodeWithSelector(VerbExecutor.InvalidSessionSpendingLimits.selector, 0, 1 ether)
+        );
+        _expectOwnerSelfCallFailure(
+            owner,
+            _spendingLimitUpdateCallData(sessionKey.addr, 0.5 ether, 0),
+            abi.encodeWithSelector(VerbExecutor.InvalidSessionSpendingLimits.selector, 0.5 ether, 0)
+        );
+        _expectOwnerSelfCallFailure(
+            owner,
+            _spendingLimitUpdateCallData(sessionKey.addr, 1.1 ether, 1 ether),
+            abi.encodeWithSelector(VerbExecutor.InvalidSessionSpendingLimits.selector, 1.1 ether, 1 ether)
+        );
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy(owner.addr, sessionKey.addr);
+        assertEq(policy.maxValuePerTransaction, 1 ether);
+        assertEq(policy.maxCumulativeValue, 3 ether);
+        assertEq(policy.nonce, 0);
+        assertEq(_readOwnerNonce(owner.addr), 1);
+    }
+
+    function test_CumulativeLimitCannotBeLoweredBelowSpent() public {
+        Vm.Wallet memory owner = _newOwner("spent-limit-update-owner");
+        Vm.Wallet memory sessionKey = vm.createWallet("spent-limit-update-session");
+        SessionTargetHarness target = new SessionTargetHarness();
+        _registerStandard(owner, sessionKey, address(target));
+        bytes memory data = abi.encodeCall(SessionTargetHarness.recordValue, (4));
+        _executeSession(
+            owner.addr,
+            sessionKey.addr,
+            address(target),
+            0.4 ether,
+            data,
+            0,
+            _sessionSignature(owner.addr, sessionKey, address(target), 0.4 ether, data, 0)
+        );
+
+        _expectOwnerSelfCallFailure(
+            owner,
+            _spendingLimitUpdateCallData(sessionKey.addr, 0.2 ether, 0.3 ether),
+            abi.encodeWithSelector(VerbExecutor.SessionCumulativeLimitBelowSpent.selector, 0.3 ether, 0.4 ether)
+        );
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy(owner.addr, sessionKey.addr);
+        assertEq(policy.maxValuePerTransaction, 1 ether);
+        assertEq(policy.maxCumulativeValue, 3 ether);
+        assertEq(policy.spent, 0.4 ether);
+        assertEq(policy.nonce, 1);
+        assertEq(_readOwnerNonce(owner.addr), 1);
+    }
+
+    function test_MissingAndRevokedSessionsCannotHaveLimitsUpdated() public {
+        Vm.Wallet memory owner = _newOwner("missing-limit-update-owner");
+        Vm.Wallet memory missingSession = vm.createWallet("missing-limit-update-session");
+        _expectOwnerSelfCallFailure(
+            owner,
+            _spendingLimitUpdateCallData(missingSession.addr, 0.5 ether, 1 ether),
+            abi.encodeWithSelector(VerbExecutor.SessionNotRegistered.selector, missingSession.addr)
+        );
+        assertEq(_readOwnerNonce(owner.addr), 0);
+
+        Vm.Wallet memory revokedSession = vm.createWallet("revoked-limit-update-session");
+        SessionTargetHarness target = new SessionTargetHarness();
+        _registerStandard(owner, revokedSession, address(target));
+        _revoke(owner, revokedSession.addr);
+        _expectOwnerSelfCallFailure(
+            owner,
+            _spendingLimitUpdateCallData(revokedSession.addr, 0.5 ether, 1 ether),
+            abi.encodeWithSelector(VerbExecutor.SessionRevoked.selector, revokedSession.addr)
+        );
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy(owner.addr, revokedSession.addr);
+        assertTrue(policy.revoked);
+        assertEq(policy.nonce, 0);
+        assertEq(policy.maxValuePerTransaction, 1 ether);
+        assertEq(policy.maxCumulativeValue, 3 ether);
+        assertEq(_readOwnerNonce(owner.addr), 2);
+    }
+
+    function test_DirectUnauthorizedLimitUpdateFails() public {
+        Vm.Wallet memory owner = _newOwner("unauthorized-limit-update-owner");
+        Vm.Wallet memory sessionKey = vm.createWallet("unauthorized-limit-update-session");
+        bytes memory updateData = _spendingLimitUpdateCallData(sessionKey.addr, 0.5 ether, 1 ether);
+
+        vm.expectRevert(VerbExecutor.UnauthorizedManagementCaller.selector);
+        _call(owner.addr, updateData);
+
+        assertEq(_readOwnerNonce(owner.addr), 0);
+        assertFalse(_readPolicy(owner.addr, sessionKey.addr).exists);
+    }
+
+    function test_LimitUpdateRejectsExhaustedSessionNonce() public {
+        Vm.Wallet memory owner = _newOwner("exhausted-limit-update-owner");
+        Vm.Wallet memory sessionKey = vm.createWallet("exhausted-limit-update-session");
+        SessionTargetHarness target = new SessionTargetHarness();
+        _registerStandard(owner, sessionKey, address(target));
+
+        bytes32 policySlot = keccak256(abi.encode(sessionKey.addr, SESSION_STORAGE_SLOT));
+        // SessionPolicy.nonce is the eighth word in the mapping value.
+        vm.store(owner.addr, bytes32(uint256(policySlot) + 7), bytes32(type(uint256).max));
+        assertEq(_readPolicy(owner.addr, sessionKey.addr).nonce, type(uint256).max);
+
+        _expectOwnerSelfCallFailure(
+            owner,
+            _spendingLimitUpdateCallData(sessionKey.addr, 0.5 ether, 1 ether),
+            abi.encodeWithSelector(VerbExecutor.SessionNonceExhausted.selector)
+        );
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy(owner.addr, sessionKey.addr);
+        assertEq(policy.nonce, type(uint256).max);
+        assertEq(policy.maxValuePerTransaction, 1 ether);
+        assertEq(policy.maxCumulativeValue, 3 ether);
+        assertEq(_readOwnerNonce(owner.addr), 1);
+    }
+
+    function _registerStandard(Vm.Wallet memory owner, Vm.Wallet memory sessionKey, address target) private {
+        _register(
+            owner,
+            sessionKey.addr,
+            target,
+            SessionTargetHarness.recordValue.selector,
+            0,
+            type(uint256).max,
+            1 ether,
+            3 ether
+        );
     }
 }
 

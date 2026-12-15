@@ -87,6 +87,7 @@ contract VerbExecutor is EIP712 {
     error SessionNonceExhausted();
     error SessionERC20TransferUnsupported();
     error SessionERC20ApprovalUnsupported();
+    error SessionCumulativeLimitBelowSpent(uint256 supplied, uint256 spent);
     error ManagementAuthorizationNotConsumed();
     error InvalidERC20TransferCalldata();
     error ERC20TransferCannotSendETH(uint256 value);
@@ -224,6 +225,33 @@ contract VerbExecutor is EIP712 {
         policy.revoked = true;
     }
 
+    function updateSessionSpendingLimits(address sessionKey, uint256 maxValuePerTransaction, uint256 maxCumulativeValue)
+        external
+    {
+        _consumeManagementAuthorization();
+
+        SessionPolicy storage policy = _sessionStorage().policies[sessionKey];
+        if (!policy.exists) {
+            revert SessionNotRegistered(sessionKey);
+        }
+        if (policy.revoked) {
+            revert SessionRevoked(sessionKey);
+        }
+        if (maxValuePerTransaction == 0 || maxCumulativeValue == 0 || maxValuePerTransaction > maxCumulativeValue) {
+            revert InvalidSessionSpendingLimits(maxValuePerTransaction, maxCumulativeValue);
+        }
+        if (maxCumulativeValue < policy.spent) {
+            revert SessionCumulativeLimitBelowSpent(maxCumulativeValue, policy.spent);
+        }
+        if (policy.nonce == type(uint256).max) {
+            revert SessionNonceExhausted();
+        }
+
+        policy.maxValuePerTransaction = maxValuePerTransaction;
+        policy.maxCumulativeValue = maxCumulativeValue;
+        policy.nonce += 1;
+    }
+
     function executeSessionAuthorized(
         address account,
         address sessionKey,
@@ -273,7 +301,9 @@ contract VerbExecutor is EIP712 {
         }
         if (
             target == address(this)
-                && (selector == this.registerSessionKey.selector || selector == this.revokeSessionKey.selector)
+                && (selector == this.registerSessionKey.selector
+                    || selector == this.revokeSessionKey.selector
+                    || selector == this.updateSessionSpendingLimits.selector)
         ) {
             revert SessionManagementCallNotAllowed();
         }
@@ -610,7 +640,8 @@ contract VerbExecutor is EIP712 {
             selector := calldataload(data.offset)
         }
 
-        return selector == this.registerSessionKey.selector || selector == this.revokeSessionKey.selector;
+        return selector == this.registerSessionKey.selector || selector == this.revokeSessionKey.selector
+            || selector == this.updateSessionSpendingLimits.selector;
     }
 
     function _currentNonce() private view returns (uint256 nonce) {
