@@ -29,6 +29,8 @@ contract AuthorityHarness {
 }
 
 contract TargetHarness {
+    error TargetFailure();
+
     uint256 public lastValue;
     uint256 public callCount;
     uint256 public received;
@@ -42,9 +44,18 @@ contract TargetHarness {
         callCount++;
         received += msg.value;
     }
+
+    function recordThenRevert(uint256 value) external {
+        lastValue = value;
+        callCount++;
+        revert TargetFailure();
+    }
 }
 
 contract DelegatedAccountTest is Test {
+    bytes32 private constant EIP712_DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+
     VerbExecutor private executor;
     DelegatedAdapter private adapter;
     AuthorityHarness private authorityHarness;
@@ -143,6 +154,7 @@ contract DelegatedAccountTest is Test {
         assertEq(target.callCount(), 1);
         assertEq(address(target).balance, value);
         assertEq(_readNonce(authority.addr), 1);
+        assertEq(executor.currentNonce(), 0);
     }
 
     function test_EIP712Authorization_InvalidSignatureReverts() public {
@@ -435,6 +447,323 @@ contract DelegatedAccountTest is Test {
         assertEq(target.callCount(), 1);
     }
 
+    function test_EIP712Authorization_FutureAndOutdatedNoncesRevert() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("nonce-order-authority");
+        TargetHarness target = new TargetHarness();
+        bytes memory data = abi.encodeCall(TargetHarness.recordValue, (1));
+        uint256 validUntil = type(uint256).max;
+
+        vm.expectRevert(abi.encodeWithSelector(VerbExecutor.NonceMismatch.selector, 1, 0));
+        _executeAuthorization(
+            authority.addr, authority.addr, target, 0, data, 1, 0, validUntil, block.chainid, bytes("")
+        );
+
+        bytes32 digest =
+            _authorizationDigest(authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid);
+        bytes memory signature = _sign(authority.privateKey, digest);
+        _executeAuthorization(
+            authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid, signature
+        );
+
+        vm.expectRevert(abi.encodeWithSelector(VerbExecutor.NonceMismatch.selector, 0, 1));
+        _executeAuthorization(
+            authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid, signature
+        );
+    }
+
+    function test_EIP712Authorization_TwoAuthorizationsCannotConsumeSameNonce() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("same-nonce-authority");
+        TargetHarness firstTarget = new TargetHarness();
+        TargetHarness secondTarget = new TargetHarness();
+        bytes memory firstData = abi.encodeCall(TargetHarness.recordValue, (1));
+        bytes memory secondData = abi.encodeCall(TargetHarness.recordValue, (2));
+        uint256 validUntil = type(uint256).max;
+
+        bytes memory firstSignature = _sign(
+            authority.privateKey,
+            _authorizationDigest(
+                authority.addr, authority.addr, firstTarget, 0, firstData, 0, 0, validUntil, block.chainid
+            )
+        );
+        bytes memory secondSignature = _sign(
+            authority.privateKey,
+            _authorizationDigest(
+                authority.addr, authority.addr, secondTarget, 0, secondData, 0, 0, validUntil, block.chainid
+            )
+        );
+
+        _executeAuthorization(
+            authority.addr, authority.addr, firstTarget, 0, firstData, 0, 0, validUntil, block.chainid, firstSignature
+        );
+
+        vm.expectRevert(abi.encodeWithSelector(VerbExecutor.NonceMismatch.selector, 0, 1));
+        _executeAuthorization(
+            authority.addr,
+            authority.addr,
+            secondTarget,
+            0,
+            secondData,
+            0,
+            0,
+            validUntil,
+            block.chainid,
+            secondSignature
+        );
+
+        assertEq(firstTarget.callCount(), 1);
+        assertEq(secondTarget.callCount(), 0);
+    }
+
+    function test_EIP712Authorization_FailedTargetRollsBackNonceAndTargetState() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("reverting-target-authority");
+        TargetHarness target = new TargetHarness();
+        bytes memory data = abi.encodeCall(TargetHarness.recordThenRevert, (99));
+        uint256 validUntil = type(uint256).max;
+
+        bytes memory signature = _sign(
+            authority.privateKey,
+            _authorizationDigest(authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid)
+        );
+
+        vm.expectRevert(TargetHarness.TargetFailure.selector);
+        _executeAuthorization(
+            authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid, signature
+        );
+
+        assertEq(_readNonce(authority.addr), 0);
+        assertEq(target.lastValue(), 0);
+        assertEq(target.callCount(), 0);
+    }
+
+    function test_EIP712Authorization_NoncesAreIsolatedAcrossDelegatedAccounts() public {
+        Vm.Wallet memory firstAuthority = _createDelegatedAuthority("first-nonce-isolation-authority");
+        Vm.Wallet memory secondAuthority = _createDelegatedAuthority("second-nonce-isolation-authority");
+        TargetHarness firstTarget = new TargetHarness();
+        TargetHarness secondTarget = new TargetHarness();
+        bytes memory firstData = abi.encodeCall(TargetHarness.recordValue, (1));
+        bytes memory secondData = abi.encodeCall(TargetHarness.recordValue, (2));
+        uint256 validUntil = type(uint256).max;
+        bytes memory firstSignature = _sign(
+            firstAuthority.privateKey,
+            _authorizationDigest(
+                firstAuthority.addr, firstAuthority.addr, firstTarget, 0, firstData, 0, 0, validUntil, block.chainid
+            )
+        );
+        bytes memory secondSignature = _sign(
+            secondAuthority.privateKey,
+            _authorizationDigest(
+                secondAuthority.addr, secondAuthority.addr, secondTarget, 0, secondData, 0, 0, validUntil, block.chainid
+            )
+        );
+
+        _executeAuthorization(
+            firstAuthority.addr,
+            firstAuthority.addr,
+            firstTarget,
+            0,
+            firstData,
+            0,
+            0,
+            validUntil,
+            block.chainid,
+            firstSignature
+        );
+
+        assertEq(_readNonce(firstAuthority.addr), 1);
+        assertEq(_readNonce(secondAuthority.addr), 0);
+
+        _executeAuthorization(
+            secondAuthority.addr,
+            secondAuthority.addr,
+            secondTarget,
+            0,
+            secondData,
+            0,
+            0,
+            validUntil,
+            block.chainid,
+            secondSignature
+        );
+
+        assertEq(_readNonce(firstAuthority.addr), 1);
+        assertEq(_readNonce(secondAuthority.addr), 1);
+    }
+
+    function test_EIP712Authorization_NonceIsBoundIntoSignature() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("nonce-signature-authority");
+        TargetHarness target = new TargetHarness();
+        bytes memory data = abi.encodeCall(TargetHarness.recordValue, (1));
+        uint256 validUntil = type(uint256).max;
+        bytes memory signature = _sign(
+            authority.privateKey,
+            _authorizationDigest(authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid)
+        );
+
+        _executeAuthorization(
+            authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid, signature
+        );
+
+        vm.expectPartialRevert(VerbExecutor.UnauthorizedSigner.selector);
+        _executeAuthorization(
+            authority.addr, authority.addr, target, 0, data, 1, 0, validUntil, block.chainid, signature
+        );
+
+        assertEq(_readNonce(authority.addr), 1);
+        assertEq(target.callCount(), 1);
+    }
+
+    function test_EIP712Authorization_ValidityFieldsAreBoundIntoSignature() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("validity-signature-authority");
+        TargetHarness target = new TargetHarness();
+        bytes memory data = abi.encodeCall(TargetHarness.recordValue, (1));
+        uint256 validUntil = type(uint256).max;
+        bytes memory signature = _sign(
+            authority.privateKey,
+            _authorizationDigest(authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid)
+        );
+
+        vm.expectPartialRevert(VerbExecutor.UnauthorizedSigner.selector);
+        _executeAuthorization(
+            authority.addr, authority.addr, target, 0, data, 0, 1, validUntil, block.chainid, signature
+        );
+
+        vm.expectPartialRevert(VerbExecutor.UnauthorizedSigner.selector);
+        _executeAuthorization(
+            authority.addr, authority.addr, target, 0, data, 0, 0, validUntil - 1, block.chainid, signature
+        );
+    }
+
+    function test_EIP712Domain_UsesExpectedNameVersionChainAndVerifyingContract() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("domain-fields-authority");
+        bytes memory result = _callAccount(authority.addr, abi.encodeWithSignature("eip712Domain()"));
+        (bytes1 fields, string memory name, string memory version, uint256 chainId, address verifyingContract,,) =
+            abi.decode(result, (bytes1, string, string, uint256, address, bytes32, uint256[]));
+
+        assertEq(fields, hex"0f");
+        assertEq(name, "Verb");
+        assertEq(version, "1");
+        assertEq(chainId, block.chainid);
+        assertEq(verifyingContract, authority.addr);
+        assertEq(_readDomainSeparator(authority.addr), _expectedDomainSeparator(authority.addr, block.chainid));
+    }
+
+    function test_EIP712Domain_RebuildsAfterRuntimeChainIdChange() public {
+        uint256 chainA = vm.getChainId();
+        uint256 chainB = chainA + 1;
+        Vm.Wallet memory authority = vm.createWallet("runtime-chain-domain-authority");
+        vm.signAndAttachDelegation(address(adapter), authority.privateKey, true);
+        TargetHarness target = new TargetHarness();
+        bytes memory data = abi.encodeCall(TargetHarness.recordValue, (1));
+        uint256 validUntil = type(uint256).max;
+        bytes32 digestOnA =
+            _authorizationDigest(authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, chainA);
+        bytes memory signatureOnA = _sign(authority.privateKey, digestOnA);
+
+        vm.chainId(chainB);
+
+        bytes32 digestWithAFieldOnB =
+            _authorizationDigest(authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, chainA);
+        assertTrue(digestWithAFieldOnB != digestOnA);
+        assertEq(_readDomainSeparator(authority.addr), _expectedDomainSeparator(authority.addr, chainB));
+
+        vm.expectRevert(abi.encodeWithSelector(VerbExecutor.ChainIdMismatch.selector, chainA, chainB));
+        _executeAuthorization(authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, chainA, signatureOnA);
+
+        vm.expectPartialRevert(VerbExecutor.UnauthorizedSigner.selector);
+        _executeAuthorization(authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, chainB, signatureOnA);
+
+        bytes32 digestOnB =
+            _authorizationDigest(authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, chainB);
+        _executeAuthorization(
+            authority.addr,
+            authority.addr,
+            target,
+            0,
+            data,
+            0,
+            0,
+            validUntil,
+            chainB,
+            _sign(authority.privateKey, digestOnB)
+        );
+        assertEq(target.callCount(), 1);
+    }
+
+    function test_EIP712Authorization_MalformedSignatureLengthsRevert() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("malformed-signature-authority");
+        TargetHarness target = new TargetHarness();
+        bytes memory data = abi.encodeCall(TargetHarness.recordValue, (1));
+        uint256 validUntil = type(uint256).max;
+        bytes[] memory malformedSignatures = new bytes[](3);
+        malformedSignatures[0] = bytes("");
+        malformedSignatures[1] = new bytes(64);
+        malformedSignatures[2] = new bytes(66);
+
+        for (uint256 i = 0; i < malformedSignatures.length; i++) {
+            vm.expectRevert(VerbExecutor.InvalidSignature.selector);
+            _executeAuthorization(
+                authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid, malformedSignatures[i]
+            );
+        }
+
+        assertEq(_readNonce(authority.addr), 0);
+    }
+
+    function test_EIP712Authorization_InvalidRecoveryValuesRevert() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("invalid-recovery-value-authority");
+        TargetHarness target = new TargetHarness();
+        bytes memory data = abi.encodeCall(TargetHarness.recordValue, (1));
+        uint256 validUntil = type(uint256).max;
+        bytes32 digest =
+            _authorizationDigest(authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid);
+        (, bytes32 r, bytes32 s) = vm.sign(authority.privateKey, digest);
+        uint8[4] memory invalidValues = [uint8(0), uint8(1), uint8(29), uint8(255)];
+
+        for (uint256 i = 0; i < invalidValues.length; i++) {
+            vm.expectRevert(VerbExecutor.InvalidSignature.selector);
+            _executeAuthorization(
+                authority.addr,
+                authority.addr,
+                target,
+                0,
+                data,
+                0,
+                0,
+                validUntil,
+                block.chainid,
+                abi.encodePacked(r, s, invalidValues[i])
+            );
+        }
+    }
+
+    function test_EIP712Authorization_HighSSignatureReverts() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("high-s-signature-authority");
+        TargetHarness target = new TargetHarness();
+        bytes memory data = abi.encodeCall(TargetHarness.recordValue, (1));
+        uint256 validUntil = type(uint256).max;
+        bytes32 digest =
+            _authorizationDigest(authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(authority.privateKey, digest);
+        bytes32 highS = bytes32(SECP256K1_ORDER - uint256(s));
+        uint8 flippedV = v == 27 ? 28 : 27;
+
+        vm.expectRevert(VerbExecutor.InvalidSignature.selector);
+        _executeAuthorization(
+            authority.addr,
+            authority.addr,
+            target,
+            0,
+            data,
+            0,
+            0,
+            validUntil,
+            block.chainid,
+            abi.encodePacked(r, highS, flippedV)
+        );
+
+        assertEq(_readNonce(authority.addr), 0);
+    }
+
     function test_FrontendEIP712Signature_ValidAgainstContract() public {
         string memory json = vm.readFile("test/fixtures/frontend-authorization.json");
         uint256 privateKey = vm.parseJsonUint(json, ".privateKey");
@@ -542,6 +871,16 @@ contract DelegatedAccountTest is Test {
     function _readNonce(address account) private returns (uint256) {
         bytes memory result = _callAccount(account, abi.encodeCall(VerbExecutor.currentNonce, ()));
         return abi.decode(result, (uint256));
+    }
+
+    function _readDomainSeparator(address account) private returns (bytes32) {
+        bytes memory result = _callAccount(account, abi.encodeCall(VerbExecutor.domainSeparator, ()));
+        return abi.decode(result, (bytes32));
+    }
+
+    function _expectedDomainSeparator(address verifyingContract, uint256 chainId) private pure returns (bytes32) {
+        return
+            keccak256(abi.encode(EIP712_DOMAIN_TYPEHASH, keccak256("Verb"), keccak256("1"), chainId, verifyingContract));
     }
 
     function _callAccount(address account, bytes memory data) private returns (bytes memory) {
