@@ -152,6 +152,7 @@ contract DelegatedAccountTest is Test {
 
         (bool success,) = authorityWallet.addr.call(abi.encodeCall(StorageProbeExecutor.setValue, (55)));
         assertTrue(success);
+        assertEq(authorityWallet.addr.code, abi.encodePacked(hex"ef0100", address(probeAdapter)));
 
         (bool readSuccess, bytes memory readResult) =
             authorityWallet.addr.call(abi.encodeCall(StorageProbeExecutor.readStoredValue, ()));
@@ -168,8 +169,100 @@ contract DelegatedAccountTest is Test {
         assertEq(balance, 2 ether);
     }
 
+    function test_EIP7702Delegation_StorageIsolatedAcrossAuthorities() public {
+        Vm.Wallet memory firstAuthority = vm.createWallet("first-eip7702-storage-authority");
+        Vm.Wallet memory secondAuthority = vm.createWallet("second-eip7702-storage-authority");
+
+        vm.signAndAttachDelegation(address(probeAdapter), firstAuthority.privateKey);
+        (bool firstWriteSuccess,) = firstAuthority.addr.call(abi.encodeCall(StorageProbeExecutor.setValue, (111)));
+        assertTrue(firstWriteSuccess);
+
+        vm.signAndAttachDelegation(address(probeAdapter), secondAuthority.privateKey);
+        (bool secondWriteSuccess,) = secondAuthority.addr.call(abi.encodeCall(StorageProbeExecutor.setValue, (222)));
+        assertTrue(secondWriteSuccess);
+
+        assertEq(
+            abi.decode(
+                _callAccount(firstAuthority.addr, abi.encodeCall(StorageProbeExecutor.readStoredValue, ())), (uint256)
+            ),
+            111
+        );
+        assertEq(
+            abi.decode(
+                _callAccount(secondAuthority.addr, abi.encodeCall(StorageProbeExecutor.readStoredValue, ())), (uint256)
+            ),
+            222
+        );
+        assertEq(probe.readStoredValue(), 0);
+    }
+
+    function test_EIP7702Delegation_CanRepeatChangeClearAndRedelegate() public {
+        Vm.Wallet memory authority = vm.createWallet("eip7702-lifecycle-authority");
+        StorageProbeExecutor alternateProbe = new StorageProbeExecutor();
+        DelegatedAdapter alternateAdapter = new DelegatedAdapter(address(alternateProbe));
+        bytes memory setValueCall = abi.encodeCall(StorageProbeExecutor.setValue, (11));
+
+        vm.signAndAttachDelegation(address(probeAdapter), authority.privateKey);
+        _callAccount(authority.addr, setValueCall);
+        assertEq(authority.addr.code, abi.encodePacked(hex"ef0100", address(probeAdapter)));
+
+        vm.signAndAttachDelegation(address(probeAdapter), authority.privateKey);
+        _callAccount(authority.addr, abi.encodeCall(StorageProbeExecutor.setValue, (22)));
+        assertEq(
+            abi.decode(
+                _callAccount(authority.addr, abi.encodeCall(StorageProbeExecutor.readStoredValue, ())), (uint256)
+            ),
+            22
+        );
+
+        vm.signAndAttachDelegation(address(alternateAdapter), authority.privateKey);
+        _callAccount(authority.addr, abi.encodeCall(StorageProbeExecutor.setValue, (33)));
+        assertEq(authority.addr.code, abi.encodePacked(hex"ef0100", address(alternateAdapter)));
+        assertEq(
+            abi.decode(
+                _callAccount(authority.addr, abi.encodeCall(StorageProbeExecutor.readStoredValue, ())), (uint256)
+            ),
+            33
+        );
+        assertEq(probe.readStoredValue(), 0);
+        assertEq(alternateProbe.readStoredValue(), 0);
+
+        vm.signAndAttachDelegation(address(0), authority.privateKey);
+        (bool clearedCallSuccess, bytes memory clearedCallResult) =
+            authority.addr.call(abi.encodeCall(StorageProbeExecutor.readStoredValue, ()));
+        assertTrue(clearedCallSuccess);
+        assertEq(clearedCallResult.length, 0);
+        assertEq(authority.addr.code.length, 0);
+
+        vm.signAndAttachDelegation(address(alternateAdapter), authority.privateKey);
+        _callAccount(authority.addr, abi.encodeCall(StorageProbeExecutor.setValue, (44)));
+        assertEq(
+            abi.decode(
+                _callAccount(authority.addr, abi.encodeCall(StorageProbeExecutor.readStoredValue, ())), (uint256)
+            ),
+            44
+        );
+    }
+
+    function test_DirectVerbExecutorUsesImplementationContextAndRejectsAuthorityClaim() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("direct-implementation-context-authority");
+        TargetHarness target = new TargetHarness();
+        bytes memory data = abi.encodeCall(TargetHarness.recordValue, (1));
+        bytes32 delegatedDomain = _readDomainSeparator(authority.addr);
+        bytes32 implementationDomain = executor.domainSeparator();
+
+        assertTrue(delegatedDomain != implementationDomain);
+
+        vm.expectRevert(abi.encodeWithSelector(VerbExecutor.WrongAccount.selector, authority.addr, address(executor)));
+        executor.executeAuthorized(
+            authority.addr, address(target), 0, data, 0, 0, type(uint256).max, block.chainid, bytes("")
+        );
+        assertEq(target.callCount(), 0);
+    }
+
     function test_EIP712Authorization_ValidSignatureExecutes() public {
         Vm.Wallet memory authority = _createDelegatedAuthority("valid-authority");
+        assertEq(authority.addr.code, abi.encodePacked(hex"ef0100", address(adapter)));
         TargetHarness target = new TargetHarness();
         bytes memory data = abi.encodeCall(TargetHarness.recordValue, (42));
         uint256 value = 0.25 ether;

@@ -200,11 +200,12 @@ The current test suite validates:
 - Nonce validation and replay protection.
 - Modified target, value, and calldata rejection.
 - EIP-7702 delegated account execution.
+- EIP-7702 designation bytes, account-context execution, authority storage isolation, and delegation lifecycle operations.
 - Session-key registration, execution permissions, expiry, ETH limits, nonce isolation, revocation, and storage isolation.
 - Reentrant replay rejection and nested execution with separately signed next-nonce authorizations.
 - ETH callback accounting, failed-call rollback, and permissionless relayer submission with replay rejection.
 
-**Current test status:** 70 tests passed, 0 failed, 0 skipped.
+**Current test status:** 73 tests passed, 0 failed, 0 skipped.
 
 ### Test Organization for Upcoming Work
 
@@ -244,6 +245,14 @@ The review also removed unauthenticated test/debug storage functions from the pr
 **Remaining limitations:** This review does not establish that arbitrary targets are safe or that all callback interactions are harmless. Separately signed next-nonce authorizations can execute during callbacks. Permissionless relaying does not guarantee transaction ordering or inclusion. Session spending limits account only for direct ETH value, not indirect ETH effects or ERC-20 movements.
 
 This remains a proof of concept and is not production-ready. Further audit, target-specific risk controls, and production relayer design are required.
+
+### Day 19 — EIP-7702 Delegated Account PoC
+
+This design does not deploy a conventional wallet contract at the user's EOA. An EIP-7702 authorization sets the EOA's code to the 23-byte delegation indicator `0xef0100 || DelegatedAdapter`. Calls to the authority execute the adapter in the authority's context; the adapter's fallback then `delegatecall`s the fixed `VerbExecutor`, preserving the authority as `address(this)` and using its storage. `msg.sender` remains the caller of the authority.
+
+Foundry tests use `vm.signAndAttachDelegation` to sign and apply EIP-7702 authorizations in the local EVM. They check the designation bytes, authority and caller context, writes and reads in authority storage, isolation between delegated EOAs, direct implementation behavior, and repeated, changed, and cleared delegations. Production EIP-712 authorization tests also execute through the delegated adapter. `StorageProbeExecutor` and `AuthorityHarness` are test-only: the former exposes context and storage for assertions; the latter demonstrates ordinary `delegatecall` and is not treated as an EIP-7702 test.
+
+**Local-test limitation:** These tests use Foundry's EIP-7702 cheatcode, not a broadcast set-code transaction or an Arbitrum network. In the current local test environment, clearing a delegation with a zero-address authorization causes the probe storage slot to read as zero after delegation is restored. The lifecycle test verifies code clearing and re-delegation but does not assert storage continuity across that transition. Verify that edge case against a spec-compliant client before relying on it. Local tests do not establish Arbitrum activation, wallet/RPC support, or production deployment behavior.
 
 ## Development Status
 
