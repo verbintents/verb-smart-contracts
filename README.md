@@ -100,6 +100,7 @@ The PoC accounts only for the ETH `value` sent directly by a successful session-
 ```text
 verb-smart-contracts/
 ├── src/
+│   ├── Counter.sol
 │   └── account/
 │       ├── DelegatedAdapter.sol
 │       └── VerbExecutor.sol
@@ -110,8 +111,12 @@ verb-smart-contracts/
 │   │   └── Reentrancy.t.sol
 │   └── Counter.t.sol
 ├── script/
+│   └── Counter.s.sol
 ├── lib/
+│   ├── forge-std/ (Git submodule)
+│   └── openzeppelin-contracts/ (Git submodule)
 ├── foundry.toml
+├── foundry.lock
 └── README.md
 ```
 
@@ -119,23 +124,26 @@ verb-smart-contracts/
 
 ### Prerequisites
 
-- Git
-- Foundry
+- Git and the Foundry toolchain: `forge`, `cast`, `anvil`, and `chisel`.
+- The project is configured for Solidity `0.8.39`; Forge downloads or selects that compiler as needed.
 
-Install Foundry: https://getfoundry.sh/
+Install Foundry using the official instructions: https://getfoundry.sh/
+The project was verified with Foundry `1.10.1`; no Foundry version is currently pinned by the repository.
 
 ### Clone the Repository
 
 ```bash
-git clone <repository-url>
+git clone --recurse-submodules <repository-url>
 cd verb-smart-contracts
 ```
 
-### Install Dependencies
+For an existing clone, initialize or refresh its pinned dependencies with:
 
 ```bash
-forge install
+git submodule update --init --recursive
 ```
+
+The repository pins `forge-std` and OpenZeppelin Contracts as Git submodules; their revisions are recorded in `foundry.lock`.
 
 ### Build Contracts
 
@@ -146,7 +154,7 @@ forge build
 ### Run Tests
 
 ```bash
-forge test -vv
+forge test -vvv
 ```
 
 ### Check Formatting
@@ -154,6 +162,28 @@ forge test -vv
 ```bash
 forge fmt --check
 ```
+
+### Local Anvil
+
+Start a local development node in one terminal:
+
+```bash
+anvil
+```
+
+In another terminal, confirm its local chain ID:
+
+```bash
+cast chain-id --rpc-url http://127.0.0.1:8545
+```
+
+Anvil's default accounts and private keys are publicly known. Use them only on the local Anvil instance; never use them on a public network. Do not use real funds for development tests.
+
+### Development Workflow
+
+1. Add implementation-specific tests alongside the related account tests.
+2. Run focused tests while iterating, then run `forge fmt --check`, `forge build`, and the full `forge test -vvv` suite.
+3. Reuse suite-local helpers within each suite. If multiple suites need the same signing/delegation setup, extract a shared base or harness rather than copying it.
 
 ## Test Coverage
 
@@ -175,6 +205,15 @@ The current test suite validates:
 - ETH callback accounting, failed-call rollback, and permissionless relayer submission with replay rejection.
 
 **Current test status:** 70 tests passed, 0 failed, 0 skipped.
+
+### Test Organization for Upcoming Work
+
+- `test/account/DelegatedAccount.t.sol` currently covers delegated execution and EIP-712 owner authorization, including nonce, chain, and validity checks. Keep that coverage rather than duplicating it in a new authorization or nonce suite; split it only if it becomes difficult to navigate.
+- `test/account/SessionKey.t.sol` owns session registration, execution permissions, revocation, per-session nonces, and the existing ETH spending-limit tests.
+- `test/account/Reentrancy.t.sol` covers callback behavior and nested authorized execution.
+- For future distinct implementations, add focused suites such as `EthExecution.t.sol`, `ERC20Execution.t.sol`, and `BatchExecution.t.sol`. Define batch failure semantics before writing batch assertions.
+- If account-wide spending limits are added separately from session limits, use a dedicated `SpendingLimits.t.sol`; do not duplicate the current session-limit cases.
+- Keep shared account signing/delegation helpers in reusable test bases or harnesses rather than adding parallel copies.
 
 ## Security Considerations
 
