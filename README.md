@@ -206,15 +206,17 @@ The current test suite validates:
 - Reentrant replay rejection and nested execution with separately signed next-nonce authorizations.
 - ETH callback accounting, failed-call rollback, and permissionless relayer submission with replay rejection.
 - Native ETH and ERC-20 transfers, including SafeERC20 return conventions, transfer failures, replay, and token callbacks.
+- Owner-authorized atomic batches, including EIP-712 field binding, ordered return data, rollback, and reentrancy.
 
-**Current test status:** 88 tests passed, 0 failed, 0 skipped.
+**Current test status:** 108 tests passed, 0 failed, 0 skipped.
 
 ### Test Organization for Upcoming Work
 
 - `test/account/DelegatedAccount.t.sol` currently covers delegated execution and EIP-712 owner authorization, including nonce, chain, and validity checks. Keep that coverage rather than duplicating it in a new authorization or nonce suite; split it only if it becomes difficult to navigate.
 - `test/account/SessionKey.t.sol` owns session registration, execution permissions, revocation, per-session nonces, and the existing ETH spending-limit tests.
 - `test/account/Reentrancy.t.sol` covers callback behavior and nested authorized execution.
-- `test/account/TokenExecution.t.sol` covers the current ETH and ERC-20 transfer paths. Add a focused `BatchExecution.t.sol` only when batch failure semantics are defined.
+- `test/account/TokenExecution.t.sol` covers the single-call ETH and ERC-20 transfer paths.
+- `test/account/BatchExecution.t.sol` covers owner-authorized batch hashing, ordered execution, atomic rollback, and callback behavior.
 - If account-wide spending limits are added separately from session limits, use a dedicated `SpendingLimits.t.sol`; do not duplicate the current session-limit cases.
 - Keep shared account signing/delegation helpers in reusable test bases or harnesses rather than adding parallel copies.
 
@@ -276,7 +278,23 @@ The owner execution path recognizes the canonical `IERC20.transfer(address,uint2
 
 **Session-key restriction:** `executeSessionAuthorized` rejects the standard ERC-20 `transfer(address,uint256)` selector with `SessionERC20TransferUnsupported` before changing the session nonce or spending state. Session transfers remain disabled until token-specific spending limits exist. The existing ETH spending limits also do not constrain token amounts reached through other explicitly permitted selectors, such as `transferFrom`.
 
-**Other limitations:** This covers owner-authorized `transfer`, not `transferFrom`, approvals, or batch transfers. Safe return-value handling does not establish that a token is trustworthy or that the recipient receives the nominal amount; fee-on-transfer, rebasing, malicious, and other nonstandard token behavior remains a risk. The adapter fallback remains nonpayable, so native transfers draw on the account balance rather than attached transaction value. All transfer tests are local Foundry tests; no live network or Arbitrum behavior is verified.
+**Other limitations:** This covers owner-authorized `transfer`, not `transferFrom`, approvals, or specialized token batch methods. Multiple canonical `transfer` calls can be included in the owner-authorized batch feature documented below. Safe return-value handling does not establish that a token is trustworthy or that the recipient receives the nominal amount; fee-on-transfer, rebasing, malicious, and other nonstandard token behavior remains a risk. The adapter fallback remains nonpayable, so native transfers draw on the account balance rather than attached transaction value. All transfer tests are local Foundry tests; no live network or Arbitrum behavior is verified.
+
+### Day 23 — Owner-Authorized Atomic Batch Execution
+
+`executeBatchAuthorized()` accepts an ordered array of `(target, value, data)` calls and returns one return-data entry per successful call in the same order. It uses the existing `Verb` version `1` EIP-712 domain, owner signer, delegated-account context, chain check, validity window, and owner nonce storage. The existing single-call authorization type and signing format are unchanged.
+
+The batch EIP-712 struct uses `BatchAuthorization(address account,bytes32 batchHash,uint256 nonce,uint256 validAfter,uint256 validUntil,uint256 chainId)`. Each call is first hashed as `keccak256(abi.encode(target, value, keccak256(data)))`. The ordered array of those fixed-size hashes is committed as `keccak256(abi.encode(callHashes))`; ABI encoding the dynamic array includes its length, so count, contents, values, calldata, and ordering are bound without packed encoding. The batch hash and authorization fields are then included in the EIP-712 struct hash.
+
+The function rejects an empty batch, zero targets, and more than 10 calls. The initial maximum of 10 is a conservative limit to bound per-transaction call processing, calldata, and returned data; it is not a chain-specific gas guarantee and may need reevaluation before production. A valid batch consumes exactly one owner nonce before its first external call. Calls execute sequentially through the existing `_executeTargetCall`, so native ETH and canonical ERC-20 `transfer` keep their existing behavior. Session-authorized batch execution is not provided.
+
+Execution is atomic: any target failure bubbles its revert data and reverts prior external effects and the nonce update. Reentering with the same batch authorization fails on the consumed nonce; a separately signed next-nonce authorization can execute during a callback, consistent with the existing execution model. Owner-authorized session-management calls retain their existing exact-call authorization guard.
+
+Session registration and revocation remain available as an individual owner-authorized self-call through `executeAuthorized()`. They can also be included as management calls in `executeBatchAuthorized()`. Both paths use the same exact-calldata authorization guard: the executor records the hash of the authorized management calldata, and the management function requires `msg.sender == address(this)` and a matching calldata hash before consuming that authorization. Direct calls remain rejected, and an unconsumed authorization causes the execution to revert.
+
+The adapter fallback is nonpayable. As with single-call execution, a batch cannot be funded by ETH attached by the submitter; each batch ETH value is paid from the delegated account's existing balance. A failed transfer or later call reverts earlier batch effects.
+
+Foundry tests cover successful ETH and ERC-20 batches, multiple targets and ordered return data, mutations to every batch-content dimension, account/chain/validity/signature checks, nonce and replay behavior, empty/oversized/zero-target inputs, target and balance rollback, revert bubbling, callback execution, and batched session registration/revocation including management-guard consumption and rollback. These are local unit-test results only; no testnet, wallet, or Arbitrum behavior is established.
 
 ## Development Status
 

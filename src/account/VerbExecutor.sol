@@ -24,6 +24,18 @@ contract VerbExecutor is EIP712 {
         "SessionAuthorization(address account,address sessionKey,address target,uint256 value,bytes32 calldataHash,uint256 nonce,uint256 validAfter,uint256 validUntil,uint256 chainId)"
     );
 
+    bytes32 private constant BATCH_AUTHORIZATION_TYPEHASH = keccak256(
+        "BatchAuthorization(address account,bytes32 batchHash,uint256 nonce,uint256 validAfter,uint256 validUntil,uint256 chainId)"
+    );
+
+    uint256 public constant MAX_BATCH_CALLS = 10;
+
+    struct BatchCall {
+        address target;
+        uint256 value;
+        bytes data;
+    }
+
     struct SessionPolicy {
         address sessionKey;
         address target;
@@ -77,6 +89,8 @@ contract VerbExecutor is EIP712 {
     error ManagementAuthorizationNotConsumed();
     error InvalidERC20TransferCalldata();
     error ERC20TransferCannotSendETH(uint256 value);
+    error EmptyBatch();
+    error BatchTooLarge(uint256 supplied, uint256 maximum);
 
     constructor() EIP712("Verb", "1") {}
 
@@ -108,6 +122,17 @@ contract VerbExecutor is EIP712 {
         uint256 chainId
     ) external view returns (bytes32) {
         return _authorizationDigest(account, target, value, calldataHash, nonce, validAfter, validUntil, chainId);
+    }
+
+    function batchAuthorizationDigest(
+        address account,
+        BatchCall[] calldata calls,
+        uint256 nonce,
+        uint256 validAfter,
+        uint256 validUntil,
+        uint256 chainId
+    ) external view returns (bytes32) {
+        return _batchAuthorizationDigest(account, calls, nonce, validAfter, validUntil, chainId);
     }
 
     function currentNonce() external view returns (uint256 nonce) {
@@ -350,6 +375,79 @@ contract VerbExecutor is EIP712 {
         return callResult;
     }
 
+    function executeBatchAuthorized(
+        address account,
+        BatchCall[] calldata calls,
+        uint256 nonce,
+        uint256 validAfter,
+        uint256 validUntil,
+        uint256 chainId,
+        bytes calldata signature
+    ) external payable returns (bytes[] memory results) {
+        if (account != address(this)) {
+            revert WrongAccount(account, address(this));
+        }
+        if (calls.length == 0) {
+            revert EmptyBatch();
+        }
+        if (calls.length > MAX_BATCH_CALLS) {
+            revert BatchTooLarge(calls.length, MAX_BATCH_CALLS);
+        }
+        if (validUntil < validAfter) {
+            revert InvalidTimeRange(validAfter, validUntil);
+        }
+        if (chainId != block.chainid) {
+            revert ChainIdMismatch(chainId, block.chainid);
+        }
+        if (block.timestamp < validAfter) {
+            revert AuthorizationNotYetValid(block.timestamp, validAfter);
+        }
+        if (block.timestamp > validUntil) {
+            revert AuthorizationExpired(block.timestamp, validUntil);
+        }
+
+        for (uint256 i; i < calls.length; ++i) {
+            if (calls[i].target == address(0)) {
+                revert InvalidTarget(calls[i].target);
+            }
+        }
+
+        uint256 expectedNonce = _currentNonce();
+        if (nonce != expectedNonce) {
+            revert NonceMismatch(nonce, expectedNonce);
+        }
+
+        bytes32 digest = _batchAuthorizationDigest(account, calls, nonce, validAfter, validUntil, chainId);
+        (address recovered, ECDSA.RecoverError recoverError,) = ECDSA.tryRecover(digest, signature);
+        if (recoverError != ECDSA.RecoverError.NoError) {
+            revert InvalidSignature();
+        }
+        if (recovered != account) {
+            revert UnauthorizedSigner(recovered, account);
+        }
+
+        _incrementNonce(expectedNonce);
+        results = new bytes[](calls.length);
+
+        for (uint256 i; i < calls.length; ++i) {
+            BatchCall calldata batchCall = calls[i];
+            bool managementCall = _isManagementCall(batchCall.target, batchCall.data);
+            if (managementCall) {
+                SessionStorage storage sessionStorage = _sessionStorage();
+                if (sessionStorage.authorizedManagementCall != bytes32(0)) {
+                    revert UnauthorizedManagementCaller();
+                }
+                sessionStorage.authorizedManagementCall = keccak256(batchCall.data);
+            }
+
+            results[i] = _executeTargetCall(batchCall.target, batchCall.value, batchCall.data);
+
+            if (managementCall && _sessionStorage().authorizedManagementCall != bytes32(0)) {
+                revert ManagementAuthorizationNotConsumed();
+            }
+        }
+    }
+
     function _executeTargetCall(address target, uint256 value, bytes calldata data)
         private
         returns (bytes memory callResult)
@@ -383,6 +481,29 @@ contract VerbExecutor is EIP712 {
         }
 
         return result;
+    }
+
+    function _batchAuthorizationDigest(
+        address account,
+        BatchCall[] calldata calls,
+        uint256 nonce,
+        uint256 validAfter,
+        uint256 validUntil,
+        uint256 chainId
+    ) private view returns (bytes32) {
+        bytes32 batchHash = _batchHash(calls);
+        bytes32 structHash = keccak256(
+            abi.encode(BATCH_AUTHORIZATION_TYPEHASH, account, batchHash, nonce, validAfter, validUntil, chainId)
+        );
+        return _hashTypedDataV4(structHash);
+    }
+
+    function _batchHash(BatchCall[] calldata calls) private pure returns (bytes32) {
+        bytes32[] memory callHashes = new bytes32[](calls.length);
+        for (uint256 i; i < calls.length; ++i) {
+            callHashes[i] = keccak256(abi.encode(calls[i].target, calls[i].value, keccak256(calls[i].data)));
+        }
+        return keccak256(abi.encode(callHashes));
     }
 
     function _authorizationStructHash(
