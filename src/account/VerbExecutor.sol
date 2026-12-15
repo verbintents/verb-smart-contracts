@@ -86,6 +86,7 @@ contract VerbExecutor is EIP712 {
     error SessionNonceMismatch(uint256 supplied, uint256 expected);
     error SessionNonceExhausted();
     error SessionERC20TransferUnsupported();
+    error SessionERC20ApprovalUnsupported();
     error ManagementAuthorizationNotConsumed();
     error InvalidERC20TransferCalldata();
     error ERC20TransferCannotSendETH(uint256 value);
@@ -266,6 +267,9 @@ contract VerbExecutor is EIP712 {
         }
         if (selector == IERC20.transfer.selector) {
             revert SessionERC20TransferUnsupported();
+        }
+        if (selector == IERC20.approve.selector) {
+            revert SessionERC20ApprovalUnsupported();
         }
         if (
             target == address(this)

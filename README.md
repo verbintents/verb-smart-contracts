@@ -207,8 +207,9 @@ The current test suite validates:
 - ETH callback accounting, failed-call rollback, and permissionless relayer submission with replay rejection.
 - Native ETH and ERC-20 transfers, including SafeERC20 return conventions, transfer failures, replay, and token callbacks.
 - Owner-authorized atomic batches, including EIP-712 field binding, ordered return data, rollback, and reentrancy.
+- Session ERC-20 approval rejection, existing-allowance use through `transferFrom`, and the limits of direct ETH spending accounting.
 
-**Current test status:** 108 tests passed, 0 failed, 0 skipped.
+**Current test status:** 111 tests passed, 0 failed, 0 skipped.
 
 ### Test Organization for Upcoming Work
 
@@ -276,9 +277,9 @@ The owner execution path recognizes the canonical `IERC20.transfer(address,uint2
 
 `SafeERC20` accepts standard `true` returns and no-return tokens with code, and reverts on `false`, invalid nonempty return data, missing token code, or a token revert. Nonces (and session spending state) are advanced before the external interaction; a failed transfer reverts the entire transaction and restores all state. Token callbacks can reenter, but the same authorization is rejected after its nonce is consumed; separately signed fresh-nonce execution remains possible.
 
-**Session-key restriction:** `executeSessionAuthorized` rejects the standard ERC-20 `transfer(address,uint256)` selector with `SessionERC20TransferUnsupported` before changing the session nonce or spending state. Session transfers remain disabled until token-specific spending limits exist. The existing ETH spending limits also do not constrain token amounts reached through other explicitly permitted selectors, such as `transferFrom`.
+**Session-key restrictions:** `executeSessionAuthorized` rejects the standard ERC-20 `transfer(address,uint256)` selector with `SessionERC20TransferUnsupported` and the standard `approve(address,uint256)` selector with `SessionERC20ApprovalUnsupported`, before changing the session nonce or spending state. These restrictions apply only to session-authorized calls. Owner-authorized calls and batches retain their existing behavior.
 
-**Other limitations:** This covers owner-authorized `transfer`, not `transferFrom`, approvals, or specialized token batch methods. Multiple canonical `transfer` calls can be included in the owner-authorized batch feature documented below. Safe return-value handling does not establish that a token is trustworthy or that the recipient receives the nominal amount; fee-on-transfer, rebasing, malicious, and other nonstandard token behavior remains a risk. The adapter fallback remains nonpayable, so native transfers draw on the account balance rather than attached transaction value. All transfer tests are local Foundry tests; no live network or Arbitrum behavior is verified.
+**Other limitations:** SafeERC20-specific handling here covers owner-authorized `transfer`, not `transferFrom`, `approve`, or specialized token batch methods; those owner-authorized calls use the ordinary target-call path. Multiple canonical `transfer` calls can be included in the owner-authorized batch feature documented below. Safe return-value handling does not establish that a token is trustworthy or that the recipient receives the nominal amount; fee-on-transfer, rebasing, malicious, and other nonstandard token behavior remains a risk. The adapter fallback remains nonpayable, so native transfers draw on the account balance rather than attached transaction value. All transfer tests are local Foundry tests; no live network or Arbitrum behavior is verified.
 
 ### Day 23 — Owner-Authorized Atomic Batch Execution
 
@@ -295,6 +296,12 @@ Session registration and revocation remain available as an individual owner-auth
 The adapter fallback is nonpayable. As with single-call execution, a batch cannot be funded by ETH attached by the submitter; each batch ETH value is paid from the delegated account's existing balance. A failed transfer or later call reverts earlier batch effects.
 
 Foundry tests cover successful ETH and ERC-20 batches, multiple targets and ordered return data, mutations to every batch-content dimension, account/chain/validity/signature checks, nonce and replay behavior, empty/oversized/zero-target inputs, target and balance rollback, revert bubbling, callback execution, and batched session registration/revocation including management-guard consumption and rollback. These are local unit-test results only; no testnet, wallet, or Arbitrum behavior is established.
+
+### Day 24 — Session Allowance Boundary
+
+`executeSessionAuthorized()` rejects the standard `approve(address,uint256)` selector with `SessionERC20ApprovalUnsupported` for every registered session target, before consuming a session nonce or updating direct-ETH spending. This is a selector-based restriction, not a check that the target is an ERC-20 contract; it can also reject a non-token function with the same selector. It prevents a session from using a direct standard token approval call to create a persistent allowance that could survive session revocation. It applies only to session-authorized calls; owner-authorized calls, single-call ERC-20 transfers, and owner-authorized batches are unchanged.
+
+This is deliberately narrow, not a general protection against indirect token movement. It does not reject `transferFrom`, nonstandard approval selectors, permit mechanisms, pre-existing allowances, or indirect token movement through protocol calls or other permitted contracts. ETH spending limits still account only for the signed native `value`; they do not measure token amounts or arbitrary protocol effects. Tests demonstrate both the rejected direct approval and an external/permitted spender using a pre-existing owner-granted allowance. Review token allowances independently and grant session targets only the authority the owner intends.
 
 ## Development Status
 

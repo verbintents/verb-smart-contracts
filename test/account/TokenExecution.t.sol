@@ -86,6 +86,59 @@ contract CallbackTokenHarness is BalanceTokenHarness {
     }
 }
 
+contract AllowanceTokenHarness {
+    error InsufficientBalance(address account, uint256 balance, uint256 amount);
+    error InsufficientAllowance(address account, address spender, uint256 allowance, uint256 amount);
+
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function mint(address account, uint256 amount) external {
+        balanceOf[account] += amount;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+
+    function transfer(address recipient, uint256 amount) external returns (bool) {
+        _transfer(msg.sender, recipient, amount);
+        return true;
+    }
+
+    function transferFrom(address account, address recipient, uint256 amount) external returns (bool) {
+        uint256 currentAllowance = allowance[account][msg.sender];
+        if (currentAllowance < amount) {
+            revert InsufficientAllowance(account, msg.sender, currentAllowance, amount);
+        }
+        if (currentAllowance != type(uint256).max) {
+            allowance[account][msg.sender] = currentAllowance - amount;
+        }
+        _transfer(account, recipient, amount);
+        return true;
+    }
+
+    function _transfer(address account, address recipient, uint256 amount) private {
+        uint256 balance = balanceOf[account];
+        if (balance < amount) {
+            revert InsufficientBalance(account, balance, amount);
+        }
+        balanceOf[account] = balance - amount;
+        balanceOf[recipient] += amount;
+    }
+}
+
+contract TokenSpenderHarness {
+    function pull(AllowanceTokenHarness token, address account, address recipient, uint256 amount)
+        external
+        payable
+        returns (bool)
+    {
+        return token.transferFrom(account, recipient, amount);
+    }
+}
+
 contract TokenExecutionTest is Test {
     VerbExecutor private executor;
     DelegatedAdapter private adapter;
@@ -334,6 +387,104 @@ contract TokenExecutionTest is Test {
         assertEq(_readNonce(), 1);
     }
 
+    function test_SessionAuthorizationRejectsERC20ApprovalWithoutConsumingState() public {
+        AllowanceTokenHarness token = new AllowanceTokenHarness();
+        TokenSpenderHarness spender = new TokenSpenderHarness();
+        Vm.Wallet memory sessionKey = vm.createWallet("token-approval-session");
+        address recipient = address(0xBEEF);
+        uint256 amount = 40;
+        token.mint(authority.addr, amount);
+        _registerSession(sessionKey, address(token), IERC20.approve.selector);
+
+        bytes memory approvalData = abi.encodeCall(AllowanceTokenHarness.approve, (address(spender), amount));
+        bytes memory sessionCall = _sessionExecutionCall(sessionKey, address(token), 0, approvalData, 0);
+
+        vm.expectRevert(VerbExecutor.SessionERC20ApprovalUnsupported.selector);
+        _call(authority.addr, sessionCall);
+
+        VerbExecutor.SessionPolicy memory policy = _readSessionPolicy(sessionKey.addr);
+        assertEq(policy.nonce, 0);
+        assertEq(policy.spent, 0);
+        assertEq(token.allowance(authority.addr, address(spender)), 0);
+        assertEq(token.balanceOf(authority.addr), amount);
+        assertEq(token.balanceOf(recipient), 0);
+        assertEq(_readNonce(), 1);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                AllowanceTokenHarness.InsufficientAllowance.selector, authority.addr, address(spender), 0, 1
+            )
+        );
+        _call(address(spender), abi.encodeCall(TokenSpenderHarness.pull, (token, authority.addr, recipient, 1)));
+        assertEq(token.balanceOf(authority.addr), amount);
+        assertEq(token.allowance(authority.addr, address(spender)), 0);
+        assertEq(_readSessionPolicy(sessionKey.addr).nonce, 0);
+    }
+
+    function test_PreexistingAllowanceCanBeUsedByExternalSpenderAndPermittedSessionTarget() public {
+        AllowanceTokenHarness token = new AllowanceTokenHarness();
+        TokenSpenderHarness spender = new TokenSpenderHarness();
+        Vm.Wallet memory sessionKey = vm.createWallet("allowance-spender-session");
+        address externalRecipient = address(0xBEEF);
+        address sessionRecipient = address(0xCAFE);
+        token.mint(authority.addr, 100);
+
+        bytes memory approvalData = abi.encodeCall(AllowanceTokenHarness.approve, (address(spender), 100));
+        assertTrue(abi.decode(_execute(address(token), 0, approvalData, 0), (bool)));
+        assertEq(token.allowance(authority.addr, address(spender)), 100);
+        assertEq(_readNonce(), 1);
+
+        assertTrue(
+            abi.decode(
+                _call(
+                    address(spender),
+                    abi.encodeCall(TokenSpenderHarness.pull, (token, authority.addr, externalRecipient, 20))
+                ),
+                (bool)
+            )
+        );
+        assertEq(token.balanceOf(externalRecipient), 20);
+        assertEq(token.allowance(authority.addr, address(spender)), 80);
+
+        _registerSession(sessionKey, address(spender), TokenSpenderHarness.pull.selector, 0.2 ether, 0.5 ether);
+        bytes memory pullData = abi.encodeCall(TokenSpenderHarness.pull, (token, authority.addr, sessionRecipient, 30));
+        bytes memory sessionCall = _sessionExecutionCall(sessionKey, address(spender), 0.1 ether, pullData, 0);
+        _call(authority.addr, sessionCall);
+
+        VerbExecutor.SessionPolicy memory policy = _readSessionPolicy(sessionKey.addr);
+        assertEq(policy.nonce, 1);
+        assertEq(policy.spent, 0.1 ether);
+        assertEq(token.balanceOf(authority.addr), 50);
+        assertEq(token.balanceOf(externalRecipient), 20);
+        assertEq(token.balanceOf(sessionRecipient), 30);
+        assertEq(token.allowance(authority.addr, address(spender)), 50);
+        assertEq(authority.addr.balance, 9.9 ether);
+        assertEq(_readNonce(), 2);
+    }
+
+    function test_SessionTransferFromCanUseAnExistingAllowanceToTheDelegatedAccount() public {
+        AllowanceTokenHarness token = new AllowanceTokenHarness();
+        Vm.Wallet memory sessionKey = vm.createWallet("transfer-from-session");
+        Vm.Wallet memory tokenOwner = vm.createWallet("transfer-from-token-owner");
+        address recipient = address(0xBEEF);
+        token.mint(tokenOwner.addr, 90);
+        vm.prank(tokenOwner.addr);
+        assertTrue(token.approve(authority.addr, 70));
+        _registerSession(sessionKey, address(token), IERC20.transferFrom.selector);
+
+        bytes memory transferFromData =
+            abi.encodeCall(AllowanceTokenHarness.transferFrom, (tokenOwner.addr, recipient, 45));
+        _call(authority.addr, _sessionExecutionCall(sessionKey, address(token), 0, transferFromData, 0));
+
+        VerbExecutor.SessionPolicy memory policy = _readSessionPolicy(sessionKey.addr);
+        assertEq(policy.nonce, 1);
+        assertEq(policy.spent, 0);
+        assertEq(token.balanceOf(tokenOwner.addr), 45);
+        assertEq(token.balanceOf(recipient), 45);
+        assertEq(token.allowance(tokenOwner.addr, authority.addr), 25);
+        assertEq(_readNonce(), 1);
+    }
+
     function _execute(address target, uint256 value, bytes memory data, uint256 nonce)
         private
         returns (bytes memory returnData)
@@ -377,6 +528,50 @@ contract TokenExecutionTest is Test {
     function _readNonce() private returns (uint256) {
         bytes memory result = _call(authority.addr, abi.encodeCall(VerbExecutor.currentNonce, ()));
         return abi.decode(result, (uint256));
+    }
+
+    function _registerSession(Vm.Wallet memory sessionKey, address target, bytes4 selector) private {
+        _registerSession(sessionKey, target, selector, 1 ether, 1 ether);
+    }
+
+    function _registerSession(
+        Vm.Wallet memory sessionKey,
+        address target,
+        bytes4 selector,
+        uint256 maxValuePerTransaction,
+        uint256 maxCumulativeValue
+    ) private {
+        bytes memory registrationData = abi.encodeCall(
+            VerbExecutor.registerSessionKey,
+            (sessionKey.addr, target, selector, 0, type(uint256).max, maxValuePerTransaction, maxCumulativeValue)
+        );
+        _call(authority.addr, _signedExecutionCall(authority.addr, 0, registrationData, _readNonce()));
+    }
+
+    function _sessionExecutionCall(
+        Vm.Wallet memory sessionKey,
+        address target,
+        uint256 value,
+        bytes memory data,
+        uint256 nonce
+    ) private returns (bytes memory) {
+        bytes memory digestResult = _call(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.sessionAuthorizationDigest,
+                (authority.addr, sessionKey.addr, target, value, keccak256(data), nonce, block.chainid)
+            )
+        );
+        bytes memory signature = _sign(sessionKey.privateKey, abi.decode(digestResult, (bytes32)));
+        return abi.encodeCall(
+            VerbExecutor.executeSessionAuthorized,
+            (authority.addr, sessionKey.addr, target, value, data, nonce, block.chainid, signature)
+        );
+    }
+
+    function _readSessionPolicy(address sessionKey) private returns (VerbExecutor.SessionPolicy memory policy) {
+        bytes memory result = _call(authority.addr, abi.encodeCall(VerbExecutor.sessionPolicy, (sessionKey)));
+        policy = abi.decode(result, (VerbExecutor.SessionPolicy));
     }
 
     function _transferData(address recipient, uint256 amount) private pure returns (bytes memory) {
