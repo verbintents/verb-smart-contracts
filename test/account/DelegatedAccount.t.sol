@@ -28,6 +28,38 @@ contract AuthorityHarness {
     }
 }
 
+contract StorageProbeExecutor {
+    bytes32 private constant TEST_STORAGE_SLOT = keccak256("verb.test.StorageProbeExecutor.storage");
+
+    error ValueReverted(uint256 value);
+
+    function setValue(uint256 value) external {
+        bytes32 slot = TEST_STORAGE_SLOT;
+        assembly {
+            sstore(slot, value)
+        }
+    }
+
+    function readStoredValue() external view returns (uint256 value) {
+        bytes32 slot = TEST_STORAGE_SLOT;
+        assembly {
+            value := sload(slot)
+        }
+    }
+
+    function executionContext() external view returns (address account, address caller, uint256 balance) {
+        return (address(this), msg.sender, address(this).balance);
+    }
+
+    function setValueThenRevert(uint256 value) external {
+        bytes32 slot = TEST_STORAGE_SLOT;
+        assembly {
+            sstore(slot, value)
+        }
+        revert ValueReverted(value);
+    }
+}
+
 contract TargetHarness {
     error TargetFailure();
 
@@ -58,19 +90,25 @@ contract DelegatedAccountTest is Test {
 
     VerbExecutor private executor;
     DelegatedAdapter private adapter;
+    StorageProbeExecutor private probe;
+    DelegatedAdapter private probeAdapter;
     AuthorityHarness private authorityHarness;
 
     function setUp() public {
         executor = new VerbExecutor();
         adapter = new DelegatedAdapter(address(executor));
-        authorityHarness = new AuthorityHarness(address(adapter));
+
+        probe = new StorageProbeExecutor();
+        probeAdapter = new DelegatedAdapter(address(probe));
+
+        authorityHarness = new AuthorityHarness(address(probeAdapter));
     }
 
     function test_ArchitecturalDelegatecall_WritesAndReadsAuthorityStorage() public {
-        _callAuthority(abi.encodeCall(VerbExecutor.setValue, (123)));
+        _callAuthority(abi.encodeCall(StorageProbeExecutor.setValue, (123)));
 
         assertEq(_readAuthorityValue(), 123);
-        assertEq(executor.readStoredValue(), 0);
+        assertEq(probe.readStoredValue(), 0);
     }
 
     function test_ArchitecturalDelegatecall_PreservesExecutionContext() public {
@@ -78,7 +116,7 @@ contract DelegatedAccountTest is Test {
         vm.deal(address(authorityHarness), 3 ether);
         vm.prank(caller);
 
-        bytes memory result = _callAuthority(abi.encodeCall(VerbExecutor.executionContext, ()));
+        bytes memory result = _callAuthority(abi.encodeCall(StorageProbeExecutor.executionContext, ()));
         (address account, address actualCaller, uint256 balance) = abi.decode(result, (address, address, uint256));
 
         assertEq(account, address(authorityHarness));
@@ -87,24 +125,22 @@ contract DelegatedAccountTest is Test {
     }
 
     function test_ArchitecturalDelegatecall_BubblesRevertData() public {
-        vm.expectRevert(abi.encodeWithSelector(VerbExecutor.ValueReverted.selector, 77));
-
-        _callAuthority(abi.encodeCall(VerbExecutor.setValueThenRevert, (77)));
+        vm.expectRevert(abi.encodeWithSelector(StorageProbeExecutor.ValueReverted.selector, 77));
+        _callAuthority(abi.encodeCall(StorageProbeExecutor.setValueThenRevert, (77)));
     }
 
     function test_ArchitecturalDelegatecall_RevertRollsBackStorage() public {
-        _callAuthority(abi.encodeCall(VerbExecutor.setValue, (11)));
+        _callAuthority(abi.encodeCall(StorageProbeExecutor.setValue, (11)));
 
-        vm.expectRevert(abi.encodeWithSelector(VerbExecutor.ValueReverted.selector, 77));
-        _callAuthority(abi.encodeCall(VerbExecutor.setValueThenRevert, (77)));
+        vm.expectRevert(abi.encodeWithSelector(StorageProbeExecutor.ValueReverted.selector, 77));
+        _callAuthority(abi.encodeCall(StorageProbeExecutor.setValueThenRevert, (77)));
 
         assertEq(_readAuthorityValue(), 11);
     }
 
     function test_DirectExecutorExecutionUsesExecutorStorage() public {
-        executor.setValue(7);
-
-        assertEq(executor.readStoredValue(), 7);
+        probe.setValue(7);
+        assertEq(probe.readStoredValue(), 7);
         assertEq(_readAuthorityValue(), 0);
     }
 
@@ -112,20 +148,21 @@ contract DelegatedAccountTest is Test {
         Vm.Wallet memory authorityWallet = vm.createWallet("eip7702-authority");
         vm.deal(authorityWallet.addr, 2 ether);
 
-        vm.signAndAttachDelegation(address(adapter), authorityWallet.privateKey);
-        (bool success,) = authorityWallet.addr.call(abi.encodeCall(VerbExecutor.setValue, (55)));
+        vm.signAndAttachDelegation(address(probeAdapter), authorityWallet.privateKey);
+
+        (bool success,) = authorityWallet.addr.call(abi.encodeCall(StorageProbeExecutor.setValue, (55)));
         assertTrue(success);
 
         (bool readSuccess, bytes memory readResult) =
-            authorityWallet.addr.call(abi.encodeCall(VerbExecutor.readStoredValue, ()));
+            authorityWallet.addr.call(abi.encodeCall(StorageProbeExecutor.readStoredValue, ()));
         assertTrue(readSuccess);
         assertEq(abi.decode(readResult, (uint256)), 55);
 
         (bool contextSuccess, bytes memory contextResult) =
-            authorityWallet.addr.call(abi.encodeCall(VerbExecutor.executionContext, ()));
+            authorityWallet.addr.call(abi.encodeCall(StorageProbeExecutor.executionContext, ()));
         assertTrue(contextSuccess);
-        (address account, address caller, uint256 balance) = abi.decode(contextResult, (address, address, uint256));
 
+        (address account, address caller, uint256 balance) = abi.decode(contextResult, (address, address, uint256));
         assertEq(account, authorityWallet.addr);
         assertEq(caller, address(this));
         assertEq(balance, 2 ether);
@@ -444,6 +481,33 @@ contract DelegatedAccountTest is Test {
             authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid, signature
         );
 
+        assertEq(target.callCount(), 1);
+    }
+
+    function test_EIP712Authorization_PermissionlessRelayerCanSubmitSignedIntentOnlyOnce() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("relayer-front-run-authority");
+        TargetHarness target = new TargetHarness();
+        bytes memory data = abi.encodeCall(TargetHarness.recordValue, (7));
+        uint256 validUntil = type(uint256).max;
+        bytes memory signature = _sign(
+            authority.privateKey,
+            _authorizationDigest(authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid)
+        );
+
+        address frontRunningRelayer = address(0xBEEF);
+        vm.prank(frontRunningRelayer);
+        _executeAuthorization(
+            authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid, signature
+        );
+
+        assertEq(target.lastValue(), 7);
+        assertEq(target.callCount(), 1);
+        assertEq(_readNonce(authority.addr), 1);
+
+        vm.expectRevert(abi.encodeWithSelector(VerbExecutor.NonceMismatch.selector, 0, 1));
+        _executeAuthorization(
+            authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid, signature
+        );
         assertEq(target.callCount(), 1);
     }
 
@@ -801,7 +865,7 @@ contract DelegatedAccountTest is Test {
     }
 
     function _readAuthorityValue() private returns (uint256) {
-        bytes memory result = _callAuthority(abi.encodeCall(VerbExecutor.readStoredValue, ()));
+        bytes memory result = _callAuthority(abi.encodeCall(StorageProbeExecutor.readStoredValue, ()));
         return abi.decode(result, (uint256));
     }
 

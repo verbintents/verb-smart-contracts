@@ -763,6 +763,28 @@ contract SessionKeyExecutionPolicyTest is SessionKeyTestBase {
         assertEq(_readPolicy(owner.addr, revokeSession.addr).nonce, 0);
     }
 
+    function test_SessionCannotInvokeOwnerExecutionWithoutOwnerSignature() public {
+        Vm.Wallet memory owner = _newOwner("session-owner-execution-owner");
+        Vm.Wallet memory sessionKey = vm.createWallet("session-owner-execution-key");
+        SessionTargetHarness target = new SessionTargetHarness();
+        _registerStandard(owner, sessionKey, owner.addr, VerbExecutor.executeAuthorized.selector);
+
+        bytes memory targetData = abi.encodeCall(SessionTargetHarness.recordValue, (42));
+        bytes memory ownerExecution = abi.encodeCall(
+            VerbExecutor.executeAuthorized,
+            (owner.addr, address(target), 0, targetData, 1, 0, type(uint256).max, block.chainid, bytes(""))
+        );
+        bytes memory sessionSignature = _sessionSignature(owner.addr, sessionKey, owner.addr, 0, ownerExecution, 0);
+
+        vm.expectRevert(VerbExecutor.InvalidSignature.selector);
+        _executeSession(owner.addr, sessionKey.addr, owner.addr, 0, ownerExecution, 0, sessionSignature);
+
+        assertEq(_readOwnerNonce(owner.addr), 1);
+        assertEq(_readPolicy(owner.addr, sessionKey.addr).nonce, 0);
+        assertEq(_readPolicy(owner.addr, sessionKey.addr).spent, 0);
+        assertEq(target.callCount(), 0);
+    }
+
     function _registerStandard(Vm.Wallet memory owner, Vm.Wallet memory sessionKey, address target, bytes4 selector)
         private
     {

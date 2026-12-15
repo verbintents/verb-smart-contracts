@@ -7,9 +7,6 @@ import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 /// @title VerbExecutor
 /// @notice EIP-7702 delegated account executor with OpenZeppelin EIP-712 verification.
 contract VerbExecutor is EIP712 {
-    bytes32 private constant VERB_EXECUTOR_STORAGE_SLOT =
-        0xd6427ce0d93e500682b205f8e381d2d976b439e3ada5008ce227c2e9087e6de5;
-
     bytes32 private constant VERB_EXECUTOR_NONCE_STORAGE_SLOT =
         0xb76b84b55c0081ead60cfe2f1f1e9959cc7c79aba64fe886ecffe6ece4e12fdd;
 
@@ -42,7 +39,6 @@ contract VerbExecutor is EIP712 {
         bytes32 authorizedManagementCall;
     }
 
-    error ValueReverted(uint256 value);
     error InvalidTarget(address target);
     error WrongAccount(address supplied, address expected);
     error ChainIdMismatch(uint256 supplied, uint256 expected);
@@ -76,31 +72,6 @@ contract VerbExecutor is EIP712 {
     error ManagementAuthorizationNotConsumed();
 
     constructor() EIP712("Verb", "1") {}
-
-    function setValue(uint256 value) external {
-        assembly {
-            sstore(VERB_EXECUTOR_STORAGE_SLOT, value)
-        }
-    }
-
-    function readStoredValue() external view returns (uint256 value) {
-        assembly {
-            value := sload(VERB_EXECUTOR_STORAGE_SLOT)
-        }
-    }
-
-    function executionContext() external view returns (address account, address caller, uint256 balance) {
-        account = address(this);
-        caller = msg.sender;
-        balance = address(this).balance;
-    }
-
-    function setValueThenRevert(uint256 value) external {
-        assembly {
-            sstore(VERB_EXECUTOR_STORAGE_SLOT, value)
-        }
-        revert ValueReverted(value);
-    }
 
     function domainSeparator() external view returns (bytes32) {
         return _domainSeparatorV4();

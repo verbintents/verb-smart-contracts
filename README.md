@@ -106,7 +106,8 @@ verb-smart-contracts/
 ├── test/
 │   ├── account/
 │   │   ├── DelegatedAccount.t.sol
-│   │   └── SessionKey.t.sol
+│   │   ├── SessionKey.t.sol
+│   │   └── Reentrancy.t.sol
 │   └── Counter.t.sol
 ├── script/
 ├── lib/
@@ -170,12 +171,14 @@ The current test suite validates:
 - Modified target, value, and calldata rejection.
 - EIP-7702 delegated account execution.
 - Session-key registration, execution permissions, expiry, ETH limits, nonce isolation, revocation, and storage isolation.
+- Reentrant replay rejection and nested execution with separately signed next-nonce authorizations.
+- ETH callback accounting, failed-call rollback, and permissionless relayer submission with replay rejection.
 
-**Current test status:** 62 tests passed, 0 failed.
+**Current test status:** 70 tests passed, 0 failed, 0 skipped.
 
 ## Security Considerations
 
-**Proof of concept only — not production-ready.** Session-key ETH limits account only for direct ETH value sent by successful session-authorized calls. They do not constrain indirect effects of target execution. External-call behavior, reentrancy, arbitrary-call risks, and relayer security require further review before production use.
+**Proof of concept only — not production-ready.** Focused tests now cover reentrant callbacks, nonce handling, nested authorized execution, failed-call rollback, and permissionless relaying. Separately signed next-nonce authorizations may execute during callbacks. Session-key ETH limits account only for direct ETH value sent by successful session-authorized calls; they do not constrain indirect effects or ERC-20 movements. Arbitrary target behavior and relayer ordering and liveness remain risks.
 
 
 - Authorization is bound to the account, target, value, calldata hash, nonce, validity window, and chain ID.
@@ -183,6 +186,25 @@ The current test suite validates:
 - Nonces prevent replay of previously executed authorizations.
 - Dedicated namespaced storage slots avoid unintended collisions with unrelated account storage.
 - Failed target execution reverts the transaction, including the nonce update.
+
+### Day 17 — Reentrancy, Arbitrary Calls, and Relayer Review
+
+The Day 17 security review adds focused Foundry tests for callback execution, authorization replay, nested execution, ETH accounting, failed-call rollback, and permissionless relayer submission.
+
+Reviewed behavior:
+
+- Owner and session execution update their respective nonces before making external calls.
+- Re-entering with the same authorization is rejected because its nonce has already been consumed.
+- A nested call with a separately signed, valid next-nonce authorization can succeed. This is permitted by the current execution model and is not treated as an authorization bypass.
+- Session ETH spending and nonce accounting include successful nested calls. Failed target execution reverts the transfer and associated state changes.
+- Session keys cannot use `executeAuthorized()` to bypass owner signature verification.
+- Any relayer may submit an exact signed authorization. The signed payload cannot be changed, and the same authorization cannot be executed twice. Permissionless submission still permits transaction-ordering and liveness risks.
+
+The review also removed unauthenticated test/debug storage functions from the production `VerbExecutor`. Delegatecall storage and execution-context tests now use a test-only `StorageProbeExecutor`.
+
+**Remaining limitations:** This review does not establish that arbitrary targets are safe or that all callback interactions are harmless. Separately signed next-nonce authorizations can execute during callbacks. Permissionless relaying does not guarantee transaction ordering or inclusion. Session spending limits account only for direct ETH value, not indirect ETH effects or ERC-20 movements.
+
+This remains a proof of concept and is not production-ready. Further audit, target-specific risk controls, and production relayer design are required.
 
 ## Development Status
 
