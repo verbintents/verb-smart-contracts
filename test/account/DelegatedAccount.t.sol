@@ -82,6 +82,10 @@ contract TargetHarness {
         callCount++;
         revert TargetFailure();
     }
+
+    function returnValue(uint256 value) external pure returns (uint256) {
+        return value;
+    }
 }
 
 contract DelegatedAccountTest is Test {
@@ -271,6 +275,7 @@ contract DelegatedAccountTest is Test {
         uint256 validUntil = type(uint256).max;
         uint256 chainId = block.chainid;
 
+        assertEq(_readNonce(authority.addr), 0);
         bytes32 digest = _authorizationDigest(
             authority.addr, authority.addr, target, value, data, nonce, validAfter, validUntil, chainId
         );
@@ -285,6 +290,25 @@ contract DelegatedAccountTest is Test {
         assertEq(address(target).balance, value);
         assertEq(_readNonce(authority.addr), 1);
         assertEq(executor.currentNonce(), 0);
+    }
+
+    function test_EIP712Authorization_ReturnsTargetReturnData() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("return-data-authority");
+        TargetHarness target = new TargetHarness();
+        bytes memory data = abi.encodeCall(TargetHarness.returnValue, (42));
+        uint256 validUntil = type(uint256).max;
+        bytes memory signature = _sign(
+            authority.privateKey,
+            _authorizationDigest(authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid)
+        );
+
+        bytes memory result = _executeAuthorization(
+            authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid, signature
+        );
+
+        bytes memory targetResult = abi.decode(result, (bytes));
+        assertEq(abi.decode(targetResult, (uint256)), 42);
+        assertEq(_readNonce(authority.addr), 1);
     }
 
     function test_EIP712Authorization_InvalidSignatureReverts() public {
@@ -302,6 +326,7 @@ contract DelegatedAccountTest is Test {
         _executeAuthorization(
             authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid, invalidSignature
         );
+        assertEq(_readNonce(authority.addr), 0);
     }
 
     function test_EIP712Authorization_UnauthorizedSignerReverts() public {
@@ -321,6 +346,7 @@ contract DelegatedAccountTest is Test {
         _executeAuthorization(
             authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid, signature
         );
+        assertEq(_readNonce(authority.addr), 0);
     }
 
     function test_EIP712Authorization_WrongChainIdReverts() public {
@@ -338,6 +364,7 @@ contract DelegatedAccountTest is Test {
         _executeAuthorization(
             authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, wrongChainId, signature
         );
+        assertEq(_readNonce(authority.addr), 0);
     }
 
     function test_EIP712Authorization_WrongAccountReverts() public {
@@ -353,6 +380,7 @@ contract DelegatedAccountTest is Test {
 
         vm.expectRevert(abi.encodeWithSelector(VerbExecutor.WrongAccount.selector, wrongAccount, authority.addr));
         _executeAuthorization(authority.addr, wrongAccount, target, 0, data, 0, 0, validUntil, block.chainid, signature);
+        assertEq(_readNonce(authority.addr), 0);
     }
 
     function test_EIP712Authorization_ModifiedCalldataReverts() public {
@@ -371,6 +399,7 @@ contract DelegatedAccountTest is Test {
         _executeAuthorization(
             authority.addr, authority.addr, target, 0, modifiedData, 0, 0, validUntil, block.chainid, signature
         );
+        assertEq(_readNonce(authority.addr), 0);
     }
 
     function test_EIP712Authorization_ModifiedTargetReverts() public {
@@ -389,6 +418,7 @@ contract DelegatedAccountTest is Test {
         _executeAuthorization(
             authority.addr, authority.addr, modifiedTarget, 0, data, 0, 0, validUntil, block.chainid, signature
         );
+        assertEq(_readNonce(authority.addr), 0);
     }
 
     function test_EIP712Authorization_ModifiedValueReverts() public {
@@ -408,6 +438,7 @@ contract DelegatedAccountTest is Test {
         _executeAuthorization(
             authority.addr, authority.addr, target, modifiedValue, data, 0, 0, validUntil, block.chainid, signature
         );
+        assertEq(_readNonce(authority.addr), 0);
     }
 
     function test_EIP712Authorization_BoundToVerifyingContract() public {
@@ -435,6 +466,7 @@ contract DelegatedAccountTest is Test {
             block.chainid,
             signature
         );
+        assertEq(_readNonce(receivingAuthority.addr), 0);
     }
 
     function test_EIP712Authorization_BeforeValidAfterReverts() public {
@@ -456,6 +488,7 @@ contract DelegatedAccountTest is Test {
         _executeAuthorization(
             authority.addr, authority.addr, target, 0, data, 0, validAfter, validUntil, block.chainid, signature
         );
+        assertEq(_readNonce(authority.addr), 0);
     }
 
     function test_EIP712Authorization_AtValidAfterBoundaryExecutes() public {
@@ -476,6 +509,7 @@ contract DelegatedAccountTest is Test {
         );
 
         assertEq(target.callCount(), 1);
+        assertEq(_readNonce(authority.addr), 1);
     }
 
     function test_EIP712Authorization_BeforeValidUntilExecutes() public {
@@ -496,6 +530,7 @@ contract DelegatedAccountTest is Test {
         );
 
         assertEq(target.callCount(), 1);
+        assertEq(_readNonce(authority.addr), 1);
     }
 
     function test_EIP712Authorization_AtExpiryBoundaryExecutes() public {
@@ -516,6 +551,7 @@ contract DelegatedAccountTest is Test {
         );
 
         assertEq(target.callCount(), 1);
+        assertEq(_readNonce(authority.addr), 1);
     }
 
     function test_EIP712Authorization_AfterExpiryReverts() public {
@@ -535,6 +571,7 @@ contract DelegatedAccountTest is Test {
         _executeAuthorization(
             authority.addr, authority.addr, target, 0, data, 0, validAfter, validUntil, block.chainid, signature
         );
+        assertEq(_readNonce(authority.addr), 0);
     }
 
     function test_EIP712Authorization_InvalidTimeRangeReverts() public {
@@ -553,6 +590,7 @@ contract DelegatedAccountTest is Test {
         _executeAuthorization(
             authority.addr, authority.addr, target, 0, data, 0, validAfter, validUntil, block.chainid, signature
         );
+        assertEq(_readNonce(authority.addr), 0);
     }
 
     function test_EIP712Authorization_ReplayReverts() public {
@@ -575,6 +613,7 @@ contract DelegatedAccountTest is Test {
         );
 
         assertEq(target.callCount(), 1);
+        assertEq(_readNonce(authority.addr), 1);
     }
 
     function test_EIP712Authorization_PermissionlessRelayerCanSubmitSignedIntentOnlyOnce() public {
@@ -614,6 +653,7 @@ contract DelegatedAccountTest is Test {
         _executeAuthorization(
             authority.addr, authority.addr, target, 0, data, 1, 0, validUntil, block.chainid, bytes("")
         );
+        assertEq(_readNonce(authority.addr), 0);
 
         bytes32 digest =
             _authorizationDigest(authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid);
@@ -626,6 +666,7 @@ contract DelegatedAccountTest is Test {
         _executeAuthorization(
             authority.addr, authority.addr, target, 0, data, 0, 0, validUntil, block.chainid, signature
         );
+        assertEq(_readNonce(authority.addr), 1);
     }
 
     function test_EIP712Authorization_TwoAuthorizationsCannotConsumeSameNonce() public {
@@ -669,6 +710,7 @@ contract DelegatedAccountTest is Test {
 
         assertEq(firstTarget.callCount(), 1);
         assertEq(secondTarget.callCount(), 0);
+        assertEq(_readNonce(authority.addr), 1);
     }
 
     function test_EIP712Authorization_FailedTargetRollsBackNonceAndTargetState() public {

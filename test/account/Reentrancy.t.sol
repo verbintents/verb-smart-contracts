@@ -142,6 +142,29 @@ contract ReentrancyTest is Test {
         assertEq(abi.decode(nonceResult, (uint256)), 3, "both owner nonces should be consumed");
     }
 
+    function test_ReentrantOwnerReplayOfSameAuthorizationFails() public {
+        bytes memory targetData = abi.encodeCall(ReentrantSessionTarget.execute, ());
+        bytes memory executionCall = _ownerExecutionCalldata(targetData, 1);
+
+        target.configure(owner.addr, executionCall);
+
+        (bool success, bytes memory result) = owner.addr.call(executionCall);
+        assertTrue(success, "outer owner execution should succeed");
+        result;
+
+        assertTrue(target.reentryAttempted(), "callback should attempt reentry");
+        assertFalse(target.reentrySucceeded(), "same owner authorization replay must fail");
+        assertEq(
+            target.reentryResult(),
+            abi.encodeWithSelector(VerbExecutor.NonceMismatch.selector, 1, 2),
+            "reentry should fail because the outer call already consumed nonce 1"
+        );
+        assertEq(target.executionCount(), 1, "target must execute only once");
+
+        bytes memory nonceResult = _call(owner.addr, abi.encodeCall(VerbExecutor.currentNonce, ()));
+        assertEq(abi.decode(nonceResult, (uint256)), 2, "outer execution should consume exactly one nonce");
+    }
+
     function test_ReentrantOwnerETHCallbackRequiresFreshOwnerAuthorization() public {
         bytes memory targetData = abi.encodeCall(ReentrantSessionTarget.execute, ());
         bytes memory outerCall = _ownerExecutionCalldata(targetData, 1, 0.2 ether);

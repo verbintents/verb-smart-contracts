@@ -108,7 +108,8 @@ verb-smart-contracts/
 │   ├── account/
 │   │   ├── DelegatedAccount.t.sol
 │   │   ├── SessionKey.t.sol
-│   │   └── Reentrancy.t.sol
+│   │   ├── Reentrancy.t.sol
+│   │   └── TokenExecution.t.sol
 │   └── Counter.t.sol
 ├── script/
 │   └── Counter.s.sol
@@ -204,15 +205,16 @@ The current test suite validates:
 - Session-key registration, execution permissions, expiry, ETH limits, nonce isolation, revocation, and storage isolation.
 - Reentrant replay rejection and nested execution with separately signed next-nonce authorizations.
 - ETH callback accounting, failed-call rollback, and permissionless relayer submission with replay rejection.
+- Native ETH and ERC-20 transfers, including SafeERC20 return conventions, transfer failures, replay, and token callbacks.
 
-**Current test status:** 73 tests passed, 0 failed, 0 skipped.
+**Current test status:** 88 tests passed, 0 failed, 0 skipped.
 
 ### Test Organization for Upcoming Work
 
 - `test/account/DelegatedAccount.t.sol` currently covers delegated execution and EIP-712 owner authorization, including nonce, chain, and validity checks. Keep that coverage rather than duplicating it in a new authorization or nonce suite; split it only if it becomes difficult to navigate.
 - `test/account/SessionKey.t.sol` owns session registration, execution permissions, revocation, per-session nonces, and the existing ETH spending-limit tests.
 - `test/account/Reentrancy.t.sol` covers callback behavior and nested authorized execution.
-- For future distinct implementations, add focused suites such as `EthExecution.t.sol`, `ERC20Execution.t.sol`, and `BatchExecution.t.sol`. Define batch failure semantics before writing batch assertions.
+- `test/account/TokenExecution.t.sol` covers the current ETH and ERC-20 transfer paths. Add a focused `BatchExecution.t.sol` only when batch failure semantics are defined.
 - If account-wide spending limits are added separately from session limits, use a dedicated `SpendingLimits.t.sol`; do not duplicate the current session-limit cases.
 - Keep shared account signing/delegation helpers in reusable test bases or harnesses rather than adding parallel copies.
 
@@ -253,6 +255,28 @@ This design does not deploy a conventional wallet contract at the user's EOA. An
 Foundry tests use `vm.signAndAttachDelegation` to sign and apply EIP-7702 authorizations in the local EVM. They check the designation bytes, authority and caller context, writes and reads in authority storage, isolation between delegated EOAs, direct implementation behavior, and repeated, changed, and cleared delegations. Production EIP-712 authorization tests also execute through the delegated adapter. `StorageProbeExecutor` and `AuthorityHarness` are test-only: the former exposes context and storage for assertions; the latter demonstrates ordinary `delegatecall` and is not treated as an EIP-7702 test.
 
 **Local-test limitation:** These tests use Foundry's EIP-7702 cheatcode, not a broadcast set-code transaction or an Arbitrum network. In the current local test environment, clearing a delegation with a zero-address authorization causes the probe storage slot to read as zero after delegation is restored. The lifecycle test verifies code clearing and re-delegation but does not assert storage continuity across that transition. Verify that edge case against a spec-compliant client before relying on it. Local tests do not establish Arbitrum activation, wallet/RPC support, or production deployment behavior.
+
+### Day 21 — Nonce Management and Intent Execution
+
+Owner authorizations use a dedicated storage slot that is zero-initialized independently for each delegated authority. Session policies are stored separately in a namespaced slot and keyed by session key; their nonce sequences are independent from the owner nonce and from other delegated accounts. Revocation does not reset session nonce or spending state, and a previously registered key cannot be registered again.
+
+Both owner and session execution require the exact current nonce and advance it before making the external target call. A repeated authorization therefore fails, including during a callback. A separately signed authorization using the next nonce may execute reentrantly; this remains intentional behavior. If target execution reverts, the entire transaction rolls back, including nonce and session spending updates. Any relayer may submit an authorization, but cannot alter its signed account, target, value, calldata, nonce, validity window, or chain. The first successful submission consumes that nonce; permissionless submission does not guarantee inclusion or ordering.
+
+`executeAuthorized()` returns the target's return data and bubbles target revert data. Day 21 tests add owner same-authorization callback replay rejection, explicit nonce-preservation assertions for rejected authorizations, and successful target return-data forwarding. Existing session tests continue to cover independent nonces, account isolation, revocation, replay, and failed-call rollback.
+
+These are local Foundry results, not evidence of live relayer behavior or production deployment readiness.
+
+### Day 22 — Native ETH and ERC-20 Transfers
+
+Native ETH transfers use the existing signed call path: the recipient is the authorization target, the ETH amount is its signed `value`, and the calldata hash covers the exact call data. Transfers spend the delegated account's existing ETH balance; this change adds no deposit or funding path.
+
+The owner execution path recognizes the canonical `IERC20.transfer(address,uint256)` selector and dispatches it through OpenZeppelin `SafeERC20.safeTransfer`. The token contract is the signed target; the recipient and token amount are encoded in the signed calldata hash, with signed ETH value set to zero. The call requires the standard 68-byte encoding. A call using the transfer selector with extra calldata or nonzero ETH value is rejected. Other target calls continue through the existing low-level call path. Successful safe transfers return ABI-encoded `true` from the executor, including for tokens that return no data.
+
+`SafeERC20` accepts standard `true` returns and no-return tokens with code, and reverts on `false`, invalid nonempty return data, missing token code, or a token revert. Nonces (and session spending state) are advanced before the external interaction; a failed transfer reverts the entire transaction and restores all state. Token callbacks can reenter, but the same authorization is rejected after its nonce is consumed; separately signed fresh-nonce execution remains possible.
+
+**Session-key restriction:** `executeSessionAuthorized` rejects the standard ERC-20 `transfer(address,uint256)` selector with `SessionERC20TransferUnsupported` before changing the session nonce or spending state. Session transfers remain disabled until token-specific spending limits exist. The existing ETH spending limits also do not constrain token amounts reached through other explicitly permitted selectors, such as `transferFrom`.
+
+**Other limitations:** This covers owner-authorized `transfer`, not `transferFrom`, approvals, or batch transfers. Safe return-value handling does not establish that a token is trustworthy or that the recipient receives the nominal amount; fee-on-transfer, rebasing, malicious, and other nonstandard token behavior remains a risk. The adapter fallback remains nonpayable, so native transfers draw on the account balance rather than attached transaction value. All transfer tests are local Foundry tests; no live network or Arbitrum behavior is verified.
 
 ## Development Status
 

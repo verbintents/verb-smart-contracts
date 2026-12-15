@@ -431,6 +431,7 @@ contract SessionKeyExecutionPolicyTest is SessionKeyTestBase {
                 (address(0xBEEF), sessionKey.addr, address(target), 0, data, 0, block.chainid, bytes(""))
             )
         );
+        assertEq(_readPolicy(owner.addr, sessionKey.addr).nonce, 0);
     }
 
     function test_UnauthorizedSessionSignerCannotExecute() public {
@@ -446,6 +447,10 @@ contract SessionKeyExecutionPolicyTest is SessionKeyTestBase {
         _executeSession(
             owner.addr, sessionKey.addr, address(target), 0, data, 0, _sign(unauthorizedKey.privateKey, digest)
         );
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy(owner.addr, sessionKey.addr);
+        assertEq(policy.nonce, 0);
+        assertEq(policy.spent, 0);
     }
 
     function test_SessionExecutionRejectsWrongTargetAndSelector() public {
@@ -673,6 +678,10 @@ contract SessionKeyExecutionPolicyTest is SessionKeyTestBase {
 
         vm.expectRevert(abi.encodeWithSelector(VerbExecutor.SessionNonceMismatch.selector, 1, 0));
         _executeSession(owner.addr, sessionKey.addr, address(target), 0, data, 1, signature);
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy(owner.addr, sessionKey.addr);
+        assertEq(policy.nonce, 0);
+        assertEq(policy.spent, 0);
     }
 
     function test_FailedSessionTargetRollsBackNonceAndSpending() public {
@@ -708,6 +717,7 @@ contract SessionKeyExecutionPolicyTest is SessionKeyTestBase {
 
         assertEq(target.callCount(), 1);
         assertEq(_readPolicy(owner.addr, sessionKey.addr).spent, 0.1 ether);
+        assertEq(_readPolicy(owner.addr, sessionKey.addr).nonce, 1);
     }
 
     function test_SessionKeyCannotInvokeOwnerManagementFunctions() public {

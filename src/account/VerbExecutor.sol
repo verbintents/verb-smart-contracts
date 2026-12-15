@@ -3,10 +3,14 @@ pragma solidity 0.8.39;
 
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
 /// @title VerbExecutor
 /// @notice EIP-7702 delegated account executor with OpenZeppelin EIP-712 verification.
 contract VerbExecutor is EIP712 {
+    using SafeERC20 for IERC20;
+
     bytes32 private constant VERB_EXECUTOR_NONCE_STORAGE_SLOT =
         0xb76b84b55c0081ead60cfe2f1f1e9959cc7c79aba64fe886ecffe6ece4e12fdd;
 
@@ -69,7 +73,10 @@ contract VerbExecutor is EIP712 {
     error SessionCumulativeLimitExceeded(uint256 supplied, uint256 spent, uint256 maximum);
     error SessionNonceMismatch(uint256 supplied, uint256 expected);
     error SessionNonceExhausted();
+    error SessionERC20TransferUnsupported();
     error ManagementAuthorizationNotConsumed();
+    error InvalidERC20TransferCalldata();
+    error ERC20TransferCannotSendETH(uint256 value);
 
     constructor() EIP712("Verb", "1") {}
 
@@ -232,6 +239,9 @@ contract VerbExecutor is EIP712 {
         if (selector != policy.selector) {
             revert SessionSelectorMismatch(selector, policy.selector);
         }
+        if (selector == IERC20.transfer.selector) {
+            revert SessionERC20TransferUnsupported();
+        }
         if (
             target == address(this)
                 && (selector == this.registerSessionKey.selector || selector == this.revokeSessionKey.selector)
@@ -265,14 +275,7 @@ contract VerbExecutor is EIP712 {
         policy.nonce = nonce + 1;
         policy.spent += value;
 
-        (bool success, bytes memory callResult) = target.call{value: value}(data);
-        if (!success) {
-            assembly {
-                revert(add(callResult, 32), mload(callResult))
-            }
-        }
-
-        return callResult;
+        return _executeTargetCall(target, value, data);
     }
 
     function executeAuthorized(
@@ -339,17 +342,47 @@ contract VerbExecutor is EIP712 {
             sessionStorage.authorizedManagementCall = keccak256(data);
         }
 
-        (bool success, bytes memory callResult) = target.call{value: value}(data);
-        if (!success) {
-            assembly {
-                revert(add(callResult, 32), mload(callResult))
-            }
-        }
+        bytes memory callResult = _executeTargetCall(target, value, data);
         if (managementCall && _sessionStorage().authorizedManagementCall != bytes32(0)) {
             revert ManagementAuthorizationNotConsumed();
         }
 
         return callResult;
+    }
+
+    function _executeTargetCall(address target, uint256 value, bytes calldata data)
+        private
+        returns (bytes memory callResult)
+    {
+        // Never treat a successful low-level call as a successful ERC-20 transfer without checking its return value.
+        if (data.length >= 4) {
+            bytes4 selector;
+            assembly ("memory-safe") {
+                selector := calldataload(data.offset)
+            }
+
+            if (selector == IERC20.transfer.selector) {
+                if (data.length != 68) {
+                    revert InvalidERC20TransferCalldata();
+                }
+                if (value != 0) {
+                    revert ERC20TransferCannotSendETH(value);
+                }
+
+                (address recipient, uint256 amount) = abi.decode(data[4:], (address, uint256));
+                IERC20(target).safeTransfer(recipient, amount);
+                return abi.encode(true);
+            }
+        }
+
+        (bool success, bytes memory result) = target.call{value: value}(data);
+        if (!success) {
+            assembly {
+                revert(add(result, 32), mload(result))
+            }
+        }
+
+        return result;
     }
 
     function _authorizationStructHash(
