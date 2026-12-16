@@ -51,7 +51,7 @@ The same page warns that the public RPC has no uptime, latency, or rate-limit gu
 - Production Solidity sources contain no hardcoded Arbitrum chain ID. Chain-specific authorization is supplied at runtime.
 - [`foundry.toml`](../foundry.toml) sets Solidity 0.8.39, optimizer enabled with 200 runs, and `via_ir = true`.
 - [`script/DeployVerb.s.sol`](../script/DeployVerb.s.sol) is the current Verb-specific deployment script in the worktree. It reads `PRIVATE_KEY` using `vm.envUint`, starts broadcasting, deploys `VerbExecutor`, then deploys `DelegatedAdapter` with the executor address, and stops broadcasting. These are two separate contract-creation transactions, not one atomic deployment. After `vm.stopBroadcast()`, the script checks that both addresses have code and are distinct, and validates the adapter runtime against the compiled template after inserting the executor immutable. These checks run against Foundry's script execution/simulation state; they are not independent post-broadcast RPC verification. The script expects a 125-byte runtime and a zero-filled 32-byte immutable reference at offset 18; the current local compiler artifact confirms those values.
-- The deployment script is present but untracked in the worktree at the time of this update. Ensure the intended script is included in the reviewed release checkout before relying on it. The repository has no Verb-specific network alias or RPC configuration.
+- The deployment script is tracked in Git and included in commit `738d37c`. The repository has no Verb-specific network alias or RPC configuration.
 - `DeployVerb` emits its Solidity events after `vm.stopBroadcast()`. Those script-level events are not events in either on-chain deployment transaction; use transaction receipts and verified code for deployment evidence.
 
 **VERIFIED FROM REPOSITORY** — Expected deployment order:
@@ -246,7 +246,8 @@ These are inspection commands only; they do not submit transactions.
 
 ## 9. Known limitations and unresolved questions
 
-- **VERIFIED FROM CURRENT WORKTREE** — `script/DeployVerb.s.sol` is the current two-contract deployment script and has succeeded in local non-broadcast simulation. It is untracked in the current worktree, so confirm it is present in the reviewed deployment checkout. The README project tree still lists only `Counter.s.sol`; update that separately if repository-wide documentation consistency is required.
+- **VERIFIED FROM GIT** — `script/DeployVerb.s.sol` is the current two-contract deployment script, is tracked, and is included in commit `738d37c`.
+- **VERIFIED FROM README** — The README project tree now lists both `Counter.s.sol` and `DeployVerb.s.sol`. This documents the repository layout; it does not evidence a live deployment.
 - **VERIFIED FROM LOCAL COMPILER ARTIFACT** — Under the current `foundry.toml` settings, the adapter runtime is 125 bytes and its executor immutable reference is offset 18, length 32. The script also checks that the template reference bytes are zero before inserting the executor address.
 - **NOT YET VERIFIED — REQUIRES LIVE TESTING** — The successful local simulation does not establish live deployment, live bytecode, RPC compatibility, wallet compatibility, or type-0x04 support. No live deployment has happened.
 - **VERIFIED FROM SCRIPT STRUCTURE** — The two creations are separate transactions, not atomic. A successful executor deployment remains on chain if adapter creation fails. `DeployVerb` has no partial-deployment recovery procedure; inspect receipts and deployed code before deciding whether or how to continue.

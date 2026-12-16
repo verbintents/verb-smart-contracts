@@ -112,7 +112,8 @@ verb-smart-contracts/
 │   │   └── TokenExecution.t.sol
 │   └── Counter.t.sol
 ├── script/
-│   └── Counter.s.sol
+│   ├── Counter.s.sol
+│   └── DeployVerb.s.sol
 ├── lib/
 │   ├── forge-std/ (Git submodule)
 │   └── openzeppelin-contracts/ (Git submodule)
