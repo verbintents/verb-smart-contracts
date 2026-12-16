@@ -208,8 +208,9 @@ The current test suite validates:
 - Native ETH and ERC-20 transfers, including SafeERC20 return conventions, transfer failures, replay, and token callbacks.
 - Owner-authorized atomic batches, including EIP-712 field binding, ordered return data, rollback, and reentrancy.
 - Session ERC-20 approval rejection, existing-allowance use through `transferFrom`, and the limits of direct ETH spending accounting.
+- Day 26 advanced session-key security boundaries: inclusive `validAfter` / `validUntil` behavior, exact per-transaction and remaining-cumulative ETH limits, malformed signatures, cross-account authorization isolation, nonce replay fuzzing, and bounded cumulative-spending fuzzing.
 
-**Current test status:** 121 tests passed, 0 failed, 0 skipped.
+**Current test status:** 127 tests passed, 0 failed, 0 skipped.
 
 ### Test Organization for Upcoming Work
 
@@ -258,6 +259,20 @@ This design does not deploy a conventional wallet contract at the user's EOA. An
 Foundry tests use `vm.signAndAttachDelegation` to sign and apply EIP-7702 authorizations in the local EVM. They check the designation bytes, authority and caller context, writes and reads in authority storage, isolation between delegated EOAs, direct implementation behavior, and repeated, changed, and cleared delegations. Production EIP-712 authorization tests also execute through the delegated adapter. `StorageProbeExecutor` and `AuthorityHarness` are test-only: the former exposes context and storage for assertions; the latter demonstrates ordinary `delegatecall` and is not treated as an EIP-7702 test.
 
 **Local-test limitation:** These tests use Foundry's EIP-7702 cheatcode, not a broadcast set-code transaction or an Arbitrum network. In the current local test environment, clearing a delegation with a zero-address authorization causes the probe storage slot to read as zero after delegation is restored. The lifecycle test verifies code clearing and re-delegation but does not assert storage continuity across that transition. Verify that edge case against a spec-compliant client before relying on it. Local tests do not establish Arbitrum activation, wallet/RPC support, or production deployment behavior.
+
+### Day 26 — Advanced Session-Key Security Testing
+
+Advanced session-key tests add adversarial coverage for the remaining authorization and policy boundaries:
+
+- Validity boundaries follow the implementation semantics: `block.timestamp == validAfter` and `block.timestamp == validUntil` execute successfully; immediately before `validAfter` and immediately after `validUntil` revert.
+- A signed authorization for one delegated account cannot execute successfully against a second delegated account, and session policies remain isolated by account storage.
+- Exact per-transaction limits and exact remaining-cumulative limits execute successfully. One wei above the remaining cumulative limit reverts without changing nonce or spending state.
+- Empty and malformed session signatures revert as invalid signatures without updating session state.
+- Fuzz tests verify that replayed or mismatched session nonces do not consume or advance the active nonce, and that two bounded ETH executions cannot drive cumulative spending above a configured limit.
+
+Existing unit coverage already verifies replayed authorizations, incorrect session keys and signers, altered value/calldata/target inputs, revocation and stale authorizations, target/selector restrictions, management-call restrictions, failed-call rollback, reentrancy, ERC-20 transfer/approval restrictions, and live spending-limit updates. The selector check is a calldata-signature discriminator, not a complete semantic policy: only the exact registered first-four-byte selector and target are enforced, with the explicit current implementation restrictions for ERC-20 transfer and approval and account-management selectors.
+
+**Remaining limitations:** Session ETH limits cover only direct `msg.value` delivered to the external target by a successful session call. They do not infer or constrain ERC-20 movement, protocol liabilities, nested or indirect ETH effects, oracle risk, malicious target behavior, or unrelated arbitrary-call semantics. The session PoC does not provide formal verification or a production security audit. Revocation and nonce/policy updates are tested locally in the delegated-account model; production key custody, relayer liveness, gas policy, upgrade controls, and target-specific allowances require separate operational review.
 
 ### Day 21 — Nonce Management and Intent Execution
 
