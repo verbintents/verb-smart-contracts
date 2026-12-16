@@ -17,6 +17,7 @@ contract ReentrantSessionTarget {
     uint256 public received;
     bool public reentryAttempted;
     bool public reentrySucceeded;
+    bool public revertAfterSuccessfulReentry;
     bytes public reentryResult;
 
     function configure(address account_, bytes calldata reentryCalldata_) external {
@@ -24,13 +25,23 @@ contract ReentrantSessionTarget {
         reentryCalldata = reentryCalldata_;
     }
 
+    function configureToRevertAfterSuccessfulReentry(address account_, bytes calldata reentryCalldata_) external {
+        account = account_;
+        reentryCalldata = reentryCalldata_;
+        revertAfterSuccessfulReentry = true;
+    }
+
     function execute() external payable {
         executionCount++;
         received += msg.value;
 
-        if (!reentryAttempted) {
+        if (account != address(0) && !reentryAttempted) {
             reentryAttempted = true;
             (reentrySucceeded, reentryResult) = account.call(reentryCalldata);
+        }
+
+        if (revertAfterSuccessfulReentry && reentrySucceeded) {
+            revert TargetFailure();
         }
     }
 
@@ -121,6 +132,57 @@ contract ReentrancyTest is Test {
         VerbExecutor.SessionPolicy memory policy = _readPolicy();
         assertEq(policy.nonce, 2);
         assertEq(policy.spent, 0.5 ether);
+    }
+
+    function test_ReentrantSessionCannotExceedCumulativeLimit() public {
+        bytes memory targetData = abi.encodeCall(ReentrantSessionTarget.execute, ());
+
+        for (uint256 nonce; nonce < 4; ++nonce) {
+            _call(owner.addr, _sessionExecutionCalldata(targetData, nonce, 1 ether));
+        }
+
+        assertEq(_readPolicy().nonce, 4);
+        assertEq(_readPolicy().spent, 4 ether);
+
+        bytes memory nestedCall = _sessionExecutionCalldata(targetData, 5, 0.4 ether);
+        bytes memory outerCall = _sessionExecutionCalldata(targetData, 4, 0.7 ether);
+        target.configure(owner.addr, nestedCall);
+        _call(owner.addr, outerCall);
+
+        assertTrue(target.reentryAttempted());
+        assertFalse(target.reentrySucceeded());
+        assertEq(
+            target.reentryResult(),
+            abi.encodeWithSelector(VerbExecutor.SessionCumulativeLimitExceeded.selector, 0.4 ether, 4.7 ether, 5 ether)
+        );
+        assertEq(target.executionCount(), 5);
+        assertEq(target.received(), 4.7 ether);
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy();
+        assertEq(policy.nonce, 5);
+        assertEq(policy.spent, 4.7 ether);
+        assertLe(policy.spent, policy.maxCumulativeValue);
+    }
+
+    function test_RevertingOuterSessionRollsBackSuccessfulNestedExecution() public {
+        bytes memory targetData = abi.encodeCall(ReentrantSessionTarget.execute, ());
+        bytes memory nestedCall = _sessionExecutionCalldata(targetData, 1, 0.3 ether);
+        bytes memory outerCall = _sessionExecutionCalldata(targetData, 0, 0.2 ether);
+        target.configureToRevertAfterSuccessfulReentry(owner.addr, nestedCall);
+
+        vm.expectRevert(ReentrantSessionTarget.TargetFailure.selector);
+        _call(owner.addr, outerCall);
+
+        assertEq(owner.addr.balance, 10 ether);
+        assertEq(target.executionCount(), 0);
+        assertEq(target.received(), 0);
+        assertFalse(target.reentryAttempted());
+        assertFalse(target.reentrySucceeded());
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy();
+        assertEq(policy.nonce, 0);
+        assertEq(policy.spent, 0);
+        assertEq(_readOwnerNonce(), 1);
     }
 
     function test_OwnerAuthorizedNestedExecutionWithFreshNonceSucceeds() public {
@@ -285,6 +347,11 @@ contract ReentrancyTest is Test {
     function _readPolicy() private returns (VerbExecutor.SessionPolicy memory policy) {
         bytes memory result = _call(owner.addr, abi.encodeCall(VerbExecutor.sessionPolicy, (sessionKey.addr)));
         policy = abi.decode(result, (VerbExecutor.SessionPolicy));
+    }
+
+    function _readOwnerNonce() private returns (uint256 nonce) {
+        bytes memory result = _call(owner.addr, abi.encodeCall(VerbExecutor.currentNonce, ()));
+        nonce = abi.decode(result, (uint256));
     }
 
     function _sign(uint256 privateKey, bytes32 digest) private pure returns (bytes memory) {

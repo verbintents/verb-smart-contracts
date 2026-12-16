@@ -209,8 +209,9 @@ The current test suite validates:
 - Owner-authorized atomic batches, including EIP-712 field binding, ordered return data, rollback, and reentrancy.
 - Session ERC-20 approval rejection, existing-allowance use through `transferFrom`, and the limits of direct ETH spending accounting.
 - Day 26 advanced session-key security boundaries: inclusive `validAfter` / `validUntil` behavior, exact per-transaction and remaining-cumulative ETH limits, malformed signatures, cross-account authorization isolation, nonce replay fuzzing, and bounded cumulative-spending fuzzing.
+- Day 28 session signature hardening for high-`s` malleability, invalid recovery values and malformed lengths; target/selector and malformed calldata behavior; cumulative limits during callbacks; and rollback when a successful nested execution is followed by an outer revert.
 
-**Current test status:** 127 tests passed, 0 failed, 0 skipped.
+**Current test status:** 132 tests passed, 0 failed, 0 skipped.
 
 ### Test Organization for Upcoming Work
 
@@ -273,6 +274,12 @@ Advanced session-key tests add adversarial coverage for the remaining authorizat
 Existing unit coverage already verifies replayed authorizations, incorrect session keys and signers, altered value/calldata/target inputs, revocation and stale authorizations, target/selector restrictions, management-call restrictions, failed-call rollback, reentrancy, ERC-20 transfer/approval restrictions, and live spending-limit updates. The selector check is a calldata-signature discriminator, not a complete semantic policy: only the exact registered first-four-byte selector and target are enforced, with the explicit current implementation restrictions for ERC-20 transfer and approval and account-management selectors.
 
 **Remaining limitations:** Session ETH limits cover only direct `msg.value` delivered to the external target by a successful session call. They do not infer or constrain ERC-20 movement, protocol liabilities, nested or indirect ETH effects, oracle risk, malicious target behavior, or unrelated arbitrary-call semantics. The session PoC does not provide formal verification or a production security audit. Revocation and nonce/policy updates are tested locally in the delegated-account model; production key custody, relayer liveness, gas policy, upgrade controls, and target-specific allowances require separate operational review.
+
+### Day 28 — Advanced Session-Key Security Test Hardening
+
+Additional Foundry tests use the repository's OpenZeppelin ECDSA verification path to reject mathematically malleable high-`s` signatures, invalid `v` recovery values, and malformed signature lengths without consuming session state; a canonical signature still executes. Selector tests exercise the same selector on different target addresses, empty and short calldata, and a selector-valid but ABI-malformed call that reverts without retaining nonce or spending changes. Callback tests show that the outer session spend is visible to a nested next-nonce call, cumulative spending remains capped, and a later outer revert rolls back a successful nested execution and both calls' state.
+
+These are local behavioral tests, not proofs of semantic target safety. ETH limits do not impose ERC-20 spending limits. Selector permissions constrain a target address and the first four calldata bytes but do not establish that arbitrary target behavior is safe. Existing token allowances and indirect protocol effects remain outside direct ETH accounting. Local Foundry tests do not establish live Arbitrum activation, wallet or RPC compatibility, or production deployment behavior.
 
 ### Day 21 — Nonce Management and Intent Execution
 

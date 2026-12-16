@@ -533,17 +533,97 @@ contract SessionKeyExecutionPolicyTest is SessionKeyTestBase {
         SessionTargetHarness target = new SessionTargetHarness();
         bytes memory data = abi.encodeCall(SessionTargetHarness.recordValue, (1));
         _registerStandard(owner, sessionKey, address(target), SessionTargetHarness.recordValue.selector);
+        bytes[] memory malformedSignatures = new bytes[](4);
+        malformedSignatures[0] = bytes("");
+        malformedSignatures[1] = hex"00";
+        malformedSignatures[2] = new bytes(64);
+        malformedSignatures[3] = new bytes(66);
 
-        vm.expectRevert(VerbExecutor.InvalidSignature.selector);
-        _executeSession(owner.addr, sessionKey.addr, address(target), 0, data, 0, hex"");
-
-        vm.expectRevert(VerbExecutor.InvalidSignature.selector);
-        _executeSession(owner.addr, sessionKey.addr, address(target), 0, data, 0, hex"00");
+        for (uint256 i; i < malformedSignatures.length; ++i) {
+            vm.expectRevert(VerbExecutor.InvalidSignature.selector);
+            _executeSession(owner.addr, sessionKey.addr, address(target), 0, data, 0, malformedSignatures[i]);
+        }
 
         VerbExecutor.SessionPolicy memory policy = _readPolicy(owner.addr, sessionKey.addr);
         assertEq(policy.nonce, 0);
         assertEq(policy.spent, 0);
         assertEq(target.callCount(), 0);
+    }
+
+    function test_SessionHighSSignatureIsRejectedButCanonicalSignatureSucceeds() public {
+        Vm.Wallet memory owner = _newOwner("session-high-s-owner");
+        Vm.Wallet memory sessionKey = vm.createWallet("session-high-s-key");
+        SessionTargetHarness target = new SessionTargetHarness();
+        bytes memory data = abi.encodeCall(SessionTargetHarness.recordValue, (1));
+        uint256 value = 0.1 ether;
+        _registerStandard(owner, sessionKey, address(target), SessionTargetHarness.recordValue.selector);
+        bytes32 digest = _sessionDigest(owner.addr, sessionKey.addr, address(target), value, data, 0);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(sessionKey.privateKey, digest);
+        bytes32 highS = bytes32(SECP256K1_ORDER - uint256(s));
+        uint8 flippedV = v == 27 ? 28 : 27;
+
+        assertEq(ecrecover(digest, v, r, s), sessionKey.addr);
+        assertEq(ecrecover(digest, flippedV, r, highS), sessionKey.addr);
+
+        vm.expectRevert(VerbExecutor.InvalidSignature.selector);
+        _executeSession(
+            owner.addr, sessionKey.addr, address(target), value, data, 0, abi.encodePacked(r, highS, flippedV)
+        );
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy(owner.addr, sessionKey.addr);
+        assertEq(policy.nonce, 0);
+        assertEq(policy.spent, 0);
+        assertEq(target.callCount(), 0);
+
+        _executeSession(owner.addr, sessionKey.addr, address(target), value, data, 0, abi.encodePacked(r, s, v));
+
+        policy = _readPolicy(owner.addr, sessionKey.addr);
+        assertEq(policy.nonce, 1);
+        assertEq(policy.spent, value);
+        assertEq(target.callCount(), 1);
+        assertEq(target.received(), value);
+    }
+
+    function test_SessionInvalidRecoveryValuesDoNotConsumeState() public {
+        Vm.Wallet memory owner = _newOwner("session-invalid-recovery-owner");
+        Vm.Wallet memory sessionKey = vm.createWallet("session-invalid-recovery-key");
+        SessionTargetHarness target = new SessionTargetHarness();
+        bytes memory data = abi.encodeCall(SessionTargetHarness.recordValue, (1));
+        _registerStandard(owner, sessionKey, address(target), SessionTargetHarness.recordValue.selector);
+        bytes32 digest = _sessionDigest(owner.addr, sessionKey.addr, address(target), 0, data, 0);
+        (, bytes32 r, bytes32 s) = vm.sign(sessionKey.privateKey, digest);
+        uint8[4] memory invalidValues = [uint8(0), uint8(1), uint8(29), uint8(255)];
+
+        for (uint256 i; i < invalidValues.length; ++i) {
+            vm.expectRevert(VerbExecutor.InvalidSignature.selector);
+            _executeSession(
+                owner.addr, sessionKey.addr, address(target), 0, data, 0, abi.encodePacked(r, s, invalidValues[i])
+            );
+        }
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy(owner.addr, sessionKey.addr);
+        assertEq(policy.nonce, 0);
+        assertEq(policy.spent, 0);
+        assertEq(target.callCount(), 0);
+    }
+
+    function test_SessionMalformedPermittedCalldataRollsBackState() public {
+        Vm.Wallet memory owner = _newOwner("session-malformed-calldata-owner");
+        Vm.Wallet memory sessionKey = vm.createWallet("session-malformed-calldata-key");
+        SessionTargetHarness target = new SessionTargetHarness();
+        bytes memory malformedData = abi.encodePacked(SessionTargetHarness.recordValue.selector);
+        uint256 value = 0.1 ether;
+        _registerStandard(owner, sessionKey, address(target), SessionTargetHarness.recordValue.selector);
+        bytes memory signature = _sessionSignature(owner.addr, sessionKey, address(target), value, malformedData, 0);
+
+        vm.expectRevert();
+        _executeSession(owner.addr, sessionKey.addr, address(target), value, malformedData, 0, signature);
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy(owner.addr, sessionKey.addr);
+        assertEq(policy.nonce, 0);
+        assertEq(policy.spent, 0);
+        assertEq(target.callCount(), 0);
+        assertEq(target.received(), 0);
     }
 
     function testFuzz_SessionNonceCannotBeReplayed(uint256 suppliedNonce) public {
@@ -718,6 +798,18 @@ contract SessionKeyExecutionPolicyTest is SessionKeyTestBase {
 
         vm.expectRevert(VerbExecutor.InvalidSessionCalldata.selector);
         _executeSession(owner.addr, sessionKey.addr, address(target), 0, hex"1234", 0, bytes(""));
+
+        vm.expectRevert(VerbExecutor.InvalidSessionCalldata.selector);
+        _executeSession(owner.addr, sessionKey.addr, address(target), 0, bytes(""), 0, bytes(""));
+
+        vm.expectRevert(VerbExecutor.InvalidSessionCalldata.selector);
+        _executeSession(owner.addr, sessionKey.addr, address(target), 0, hex"123456", 0, bytes(""));
+
+        VerbExecutor.SessionPolicy memory policy = _readPolicy(owner.addr, sessionKey.addr);
+        assertEq(policy.nonce, 0);
+        assertEq(policy.spent, 0);
+        assertEq(target.callCount(), 0);
+        assertEq(otherTarget.callCount(), 0);
     }
 
     function test_ExpiredSessionCannotExecute() public {
@@ -802,6 +894,7 @@ contract SessionKeyExecutionPolicyTest is SessionKeyTestBase {
 
         assertEq(_readPolicy(owner.addr, sessionKey.addr).spent, 0);
         assertEq(_readPolicy(owner.addr, sessionKey.addr).nonce, 0);
+        assertEq(target.callCount(), 0);
     }
 
     function test_CumulativeSpendingLimitIsEnforcedAcrossExecutions() public {
@@ -855,6 +948,7 @@ contract SessionKeyExecutionPolicyTest is SessionKeyTestBase {
 
         assertEq(_readPolicy(owner.addr, sessionKey.addr).spent, 0);
         assertEq(_readPolicy(owner.addr, sessionKey.addr).nonce, 0);
+        assertEq(target.callCount(), 0);
     }
 
     function test_SessionExecutionChecksChainId() public {
