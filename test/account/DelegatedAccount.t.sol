@@ -108,6 +108,1199 @@ contract DelegatedAccountTest is Test {
         authorityHarness = new AuthorityHarness(address(probeAdapter));
     }
 
+    function test_SessionManagement_DirectUnauthorizedRegistrationReverts() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("session-management-authority");
+
+        vm.expectRevert(VerbExecutor.UnauthorizedManagementCaller.selector);
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.registerSessionKey,
+                (
+                    address(0xBEEF),
+                    address(0xCAFE),
+                    TargetHarness.recordValue.selector,
+                    block.timestamp,
+                    block.timestamp + 1 days,
+                    1 ether,
+                    5 ether
+                )
+            )
+        );
+    }
+
+    function test_SessionManagement_OwnerAuthorizationRegistersSessionKey() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("session-owner-authority");
+        address sessionKey = address(0xBEEF);
+        TargetHarness target = new TargetHarness();
+
+        uint256 validAfter = block.timestamp;
+        uint256 validUntil = block.timestamp + 1 days;
+        uint256 maxPerTx = 1 ether;
+        uint256 maxCumulative = 5 ether;
+
+        bytes memory data = abi.encodeCall(
+            VerbExecutor.registerSessionKey,
+            (
+                sessionKey,
+                address(target),
+                TargetHarness.recordValue.selector,
+                validAfter,
+                validUntil,
+                maxPerTx,
+                maxCumulative
+            )
+        );
+
+        uint256 nonce = _readNonce(authority.addr);
+        uint256 chainId = block.chainid;
+
+        bytes memory digestResult = _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.authorizationDigest,
+                (
+                    authority.addr,
+                    authority.addr,
+                    0,
+                    keccak256(data),
+                    nonce,
+                    validAfter,
+                    validUntil,
+                    chainId
+                )
+            )
+        );
+        bytes32 digest = abi.decode(digestResult, (bytes32));
+        bytes memory signature = _sign(authority.privateKey, digest);
+
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeAuthorized,
+                (
+                    authority.addr,
+                    authority.addr,
+                    0,
+                    data,
+                    nonce,
+                    validAfter,
+                    validUntil,
+                    chainId,
+                    signature
+                )
+            )
+        );
+
+        VerbExecutor.SessionPolicy memory policy = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(VerbExecutor.sessionPolicy, (sessionKey))
+            ),
+            (VerbExecutor.SessionPolicy)
+        );
+
+        assertTrue(policy.exists);
+        assertFalse(policy.revoked);
+        assertEq(policy.sessionKey, sessionKey);
+        assertEq(policy.target, address(target));
+        assertEq(policy.selector, TargetHarness.recordValue.selector);
+        assertEq(policy.validAfter, validAfter);
+        assertEq(policy.validUntil, validUntil);
+        assertEq(policy.maxValuePerTransaction, maxPerTx);
+        assertEq(policy.maxCumulativeValue, maxCumulative);
+        assertEq(policy.spent, 0);
+        assertEq(policy.nonce, 0);
+    }
+
+    function test_SessionManagement_CannotReduceCumulativeLimitBelowSpent() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("session-limit-update-owner");
+        Vm.Wallet memory session = vm.createWallet("session-limit-update-key");
+        TargetHarness target = new TargetHarness();
+
+        uint256 validAfter = block.timestamp;
+        uint256 validUntil = block.timestamp + 1 days;
+        uint256 maxPerTx = 1 ether;
+        uint256 maxCumulative = 2 ether;
+        bytes memory registrationData = abi.encodeCall(
+            VerbExecutor.registerSessionKey,
+            (
+                session.addr,
+                address(target),
+                TargetHarness.recordValue.selector,
+                validAfter,
+                validUntil,
+                maxPerTx,
+                maxCumulative
+            )
+        );
+
+        uint256 ownerNonce = _readNonce(authority.addr);
+        bytes32 registrationDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.authorizationDigest,
+                    (
+                        authority.addr,
+                        authority.addr,
+                        0,
+                        keccak256(registrationData),
+                        ownerNonce,
+                        validAfter,
+                        validUntil,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeAuthorized,
+                (
+                    authority.addr,
+                    authority.addr,
+                    0,
+                    registrationData,
+                    ownerNonce,
+                    validAfter,
+                    validUntil,
+                    block.chainid,
+                    _sign(authority.privateKey, registrationDigest)
+                )
+            )
+        );
+
+        uint256 spentValue = 1 ether;
+        bytes memory sessionCallData = abi.encodeCall(TargetHarness.recordValue, (1001));
+        uint256 sessionNonce = 0;
+        bytes32 sessionDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.sessionAuthorizationDigest,
+                    (
+                        authority.addr,
+                        session.addr,
+                        address(target),
+                        spentValue,
+                        keccak256(sessionCallData),
+                        sessionNonce,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeSessionAuthorized,
+                (
+                    authority.addr,
+                    session.addr,
+                    address(target),
+                    spentValue,
+                    sessionCallData,
+                    sessionNonce,
+                    block.chainid,
+                    _sign(session.privateKey, sessionDigest)
+                )
+            )
+        );
+
+        VerbExecutor.SessionPolicy memory policy = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(VerbExecutor.sessionPolicy, (session.addr))
+            ),
+            (VerbExecutor.SessionPolicy)
+        );
+        assertEq(policy.spent, spentValue);
+        assertEq(policy.nonce, 1);
+
+        uint256 reducedMaxPerTx = 0.5 ether;
+        uint256 reducedMaxCumulative = 0.9 ether;
+        bytes memory updateData = abi.encodeCall(
+            VerbExecutor.updateSessionSpendingLimits,
+            (session.addr, reducedMaxPerTx, reducedMaxCumulative)
+        );
+        ownerNonce = _readNonce(authority.addr);
+        bytes32 updateDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.authorizationDigest,
+                    (
+                        authority.addr,
+                        authority.addr,
+                        0,
+                        keccak256(updateData),
+                        ownerNonce,
+                        validAfter,
+                        validUntil,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+        bytes memory updateExecution = abi.encodeCall(
+            VerbExecutor.executeAuthorized,
+            (
+                authority.addr,
+                authority.addr,
+                0,
+                updateData,
+                ownerNonce,
+                validAfter,
+                validUntil,
+                block.chainid,
+                _sign(authority.privateKey, updateDigest)
+            )
+        );
+
+        bytes memory expectedRevert = abi.encodeWithSelector(
+            VerbExecutor.SessionCumulativeLimitBelowSpent.selector, reducedMaxCumulative, spentValue
+        );
+        vm.expectRevert(expectedRevert);
+        _callAccount(authority.addr, updateExecution);
+
+        policy = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(VerbExecutor.sessionPolicy, (session.addr))
+            ),
+            (VerbExecutor.SessionPolicy)
+        );
+        assertTrue(policy.exists);
+        assertFalse(policy.revoked);
+        assertEq(policy.maxValuePerTransaction, maxPerTx);
+        assertEq(policy.maxCumulativeValue, maxCumulative);
+        assertEq(policy.spent, spentValue);
+        assertEq(policy.nonce, 1);
+        assertEq(_readNonce(authority.addr), ownerNonce);
+
+        vm.expectRevert(expectedRevert);
+        _callAccount(authority.addr, updateExecution);
+
+        policy = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(VerbExecutor.sessionPolicy, (session.addr))
+            ),
+            (VerbExecutor.SessionPolicy)
+        );
+        assertEq(policy.maxValuePerTransaction, maxPerTx);
+        assertEq(policy.maxCumulativeValue, maxCumulative);
+        assertEq(policy.spent, spentValue);
+        assertEq(policy.nonce, 1);
+        assertEq(_readNonce(authority.addr), ownerNonce);
+    }
+
+    function test_SessionExecution_ValidSessionSignatureUpdatesNonceAndSpent() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("session-execution-owner");
+        Vm.Wallet memory session = vm.createWallet("valid-session-key");
+        TargetHarness target = new TargetHarness();
+
+        uint256 validAfter = block.timestamp;
+        uint256 validUntil = block.timestamp + 1 days;
+        uint256 maxPerTx = 1 ether;
+        uint256 maxCumulative = 2 ether;
+
+        bytes memory registrationData = abi.encodeCall(
+            VerbExecutor.registerSessionKey,
+            (
+                session.addr,
+                address(target),
+                TargetHarness.recordValue.selector,
+                validAfter,
+                validUntil,
+                maxPerTx,
+                maxCumulative
+            )
+        );
+
+        uint256 ownerNonce = _readNonce(authority.addr);
+        bytes32 ownerDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.authorizationDigest,
+                    (
+                        authority.addr,
+                        authority.addr,
+                        0,
+                        keccak256(registrationData),
+                        ownerNonce,
+                        validAfter,
+                        validUntil,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeAuthorized,
+                (
+                    authority.addr,
+                    authority.addr,
+                    0,
+                    registrationData,
+                    ownerNonce,
+                    validAfter,
+                    validUntil,
+                    block.chainid,
+                    _sign(authority.privateKey, ownerDigest)
+                )
+            )
+        );
+
+        uint256 value = 0.1 ether;
+        bytes memory callData = abi.encodeCall(TargetHarness.recordValue, (123));
+        uint256 sessionNonce = 0;
+
+        bytes32 sessionDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.sessionAuthorizationDigest,
+                    (
+                        authority.addr,
+                        session.addr,
+                        address(target),
+                        value,
+                        keccak256(callData),
+                        sessionNonce,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeSessionAuthorized,
+                (
+                    authority.addr,
+                    session.addr,
+                    address(target),
+                    value,
+                    callData,
+                    sessionNonce,
+                    block.chainid,
+                    _sign(session.privateKey, sessionDigest)
+                )
+            )
+        );
+
+        VerbExecutor.SessionPolicy memory policy = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(VerbExecutor.sessionPolicy, (session.addr))
+            ),
+            (VerbExecutor.SessionPolicy)
+        );
+
+        assertEq(policy.nonce, 1);
+        assertEq(policy.spent, value);
+        assertEq(target.lastValue(), 123);
+        assertEq(target.callCount(), 1);
+        assertEq(target.received(), value);
+    }
+
+    function test_SessionExecution_TargetRevertRollsBackNonceAndSpent() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("session-target-revert-owner");
+        Vm.Wallet memory session = vm.createWallet("session-target-revert-key");
+        TargetHarness target = new TargetHarness();
+
+        uint256 validAfter = block.timestamp;
+        uint256 validUntil = block.timestamp + 1 days;
+        uint256 maxPerTx = 1 ether;
+        uint256 maxCumulative = 2 ether;
+        bytes memory registrationData = abi.encodeCall(
+            VerbExecutor.registerSessionKey,
+            (
+                session.addr,
+                address(target),
+                TargetHarness.recordThenRevert.selector,
+                validAfter,
+                validUntil,
+                maxPerTx,
+                maxCumulative
+            )
+        );
+
+        uint256 ownerNonce = _readNonce(authority.addr);
+        bytes32 ownerDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.authorizationDigest,
+                    (
+                        authority.addr,
+                        authority.addr,
+                        0,
+                        keccak256(registrationData),
+                        ownerNonce,
+                        validAfter,
+                        validUntil,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeAuthorized,
+                (
+                    authority.addr,
+                    authority.addr,
+                    0,
+                    registrationData,
+                    ownerNonce,
+                    validAfter,
+                    validUntil,
+                    block.chainid,
+                    _sign(authority.privateKey, ownerDigest)
+                )
+            )
+        );
+
+        uint256 value = 0;
+        bytes memory callData = abi.encodeCall(TargetHarness.recordThenRevert, (99));
+        uint256 sessionNonce = 0;
+        bytes32 sessionDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.sessionAuthorizationDigest,
+                    (
+                        authority.addr,
+                        session.addr,
+                        address(target),
+                        value,
+                        keccak256(callData),
+                        sessionNonce,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+
+        vm.expectRevert(TargetHarness.TargetFailure.selector);
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeSessionAuthorized,
+                (
+                    authority.addr,
+                    session.addr,
+                    address(target),
+                    value,
+                    callData,
+                    sessionNonce,
+                    block.chainid,
+                    _sign(session.privateKey, sessionDigest)
+                )
+            )
+        );
+
+        VerbExecutor.SessionPolicy memory policy = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(VerbExecutor.sessionPolicy, (session.addr))
+            ),
+            (VerbExecutor.SessionPolicy)
+        );
+
+        assertEq(policy.nonce, 0);
+        assertEq(policy.spent, 0);
+        assertEq(target.lastValue(), 0);
+        assertEq(target.callCount(), 0);
+        assertEq(target.received(), 0);
+    }
+
+    function test_SessionExecution_ReplayedSessionNonceIsRejected() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("session-replay-owner");
+        Vm.Wallet memory session = vm.createWallet("session-replay-key");
+        TargetHarness target = new TargetHarness();
+
+        uint256 validAfter = block.timestamp;
+        uint256 validUntil = block.timestamp + 1 days;
+        uint256 maxPerTx = 1 ether;
+        uint256 maxCumulative = 2 ether;
+        bytes memory registrationData = abi.encodeCall(
+            VerbExecutor.registerSessionKey,
+            (
+                session.addr,
+                address(target),
+                TargetHarness.recordValue.selector,
+                validAfter,
+                validUntil,
+                maxPerTx,
+                maxCumulative
+            )
+        );
+
+        uint256 ownerNonce = _readNonce(authority.addr);
+        bytes32 ownerDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.authorizationDigest,
+                    (
+                        authority.addr,
+                        authority.addr,
+                        0,
+                        keccak256(registrationData),
+                        ownerNonce,
+                        validAfter,
+                        validUntil,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeAuthorized,
+                (
+                    authority.addr,
+                    authority.addr,
+                    0,
+                    registrationData,
+                    ownerNonce,
+                    validAfter,
+                    validUntil,
+                    block.chainid,
+                    _sign(authority.privateKey, ownerDigest)
+                )
+            )
+        );
+
+        uint256 value = 0.1 ether;
+        bytes memory callData = abi.encodeCall(TargetHarness.recordValue, (789));
+        uint256 sessionNonce = 0;
+        bytes32 sessionDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.sessionAuthorizationDigest,
+                    (
+                        authority.addr,
+                        session.addr,
+                        address(target),
+                        value,
+                        keccak256(callData),
+                        sessionNonce,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+        bytes memory executionCall = abi.encodeCall(
+            VerbExecutor.executeSessionAuthorized,
+            (
+                authority.addr,
+                session.addr,
+                address(target),
+                value,
+                callData,
+                sessionNonce,
+                block.chainid,
+                _sign(session.privateKey, sessionDigest)
+            )
+        );
+
+        _callAccount(authority.addr, executionCall);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(VerbExecutor.SessionNonceMismatch.selector, sessionNonce, sessionNonce + 1)
+        );
+        _callAccount(authority.addr, executionCall);
+
+        VerbExecutor.SessionPolicy memory policy = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(VerbExecutor.sessionPolicy, (session.addr))
+            ),
+            (VerbExecutor.SessionPolicy)
+        );
+
+        assertEq(policy.nonce, 1);
+        assertEq(policy.spent, value);
+        assertEq(target.callCount(), 1);
+        assertEq(target.received(), value);
+        assertEq(target.lastValue(), 789);
+    }
+
+    function test_SessionExecution_RevokedSessionKeyCannotExecute() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("session-revocation-owner");
+        Vm.Wallet memory session = vm.createWallet("session-revocation-key");
+        TargetHarness target = new TargetHarness();
+
+        uint256 validAfter = block.timestamp;
+        uint256 validUntil = block.timestamp + 1 days;
+        uint256 maxPerTx = 1 ether;
+        uint256 maxCumulative = 2 ether;
+        bytes memory registrationData = abi.encodeCall(
+            VerbExecutor.registerSessionKey,
+            (
+                session.addr,
+                address(target),
+                TargetHarness.recordValue.selector,
+                validAfter,
+                validUntil,
+                maxPerTx,
+                maxCumulative
+            )
+        );
+
+        uint256 ownerNonce = _readNonce(authority.addr);
+        bytes32 registrationDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.authorizationDigest,
+                    (
+                        authority.addr,
+                        authority.addr,
+                        0,
+                        keccak256(registrationData),
+                        ownerNonce,
+                        validAfter,
+                        validUntil,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeAuthorized,
+                (
+                    authority.addr,
+                    authority.addr,
+                    0,
+                    registrationData,
+                    ownerNonce,
+                    validAfter,
+                    validUntil,
+                    block.chainid,
+                    _sign(authority.privateKey, registrationDigest)
+                )
+            )
+        );
+
+        uint256 value = 0.1 ether;
+        bytes memory callData = abi.encodeCall(TargetHarness.recordValue, (321));
+        uint256 sessionNonce = 0;
+        bytes32 sessionDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.sessionAuthorizationDigest,
+                    (
+                        authority.addr,
+                        session.addr,
+                        address(target),
+                        value,
+                        keccak256(callData),
+                        sessionNonce,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+        bytes memory sessionExecution = abi.encodeCall(
+            VerbExecutor.executeSessionAuthorized,
+            (
+                authority.addr,
+                session.addr,
+                address(target),
+                value,
+                callData,
+                sessionNonce,
+                block.chainid,
+                _sign(session.privateKey, sessionDigest)
+            )
+        );
+
+        bytes memory revocationData = abi.encodeCall(VerbExecutor.revokeSessionKey, (session.addr));
+        ownerNonce = _readNonce(authority.addr);
+        bytes32 revocationDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.authorizationDigest,
+                    (
+                        authority.addr,
+                        authority.addr,
+                        0,
+                        keccak256(revocationData),
+                        ownerNonce,
+                        validAfter,
+                        validUntil,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeAuthorized,
+                (
+                    authority.addr,
+                    authority.addr,
+                    0,
+                    revocationData,
+                    ownerNonce,
+                    validAfter,
+                    validUntil,
+                    block.chainid,
+                    _sign(authority.privateKey, revocationDigest)
+                )
+            )
+        );
+
+        vm.expectRevert(abi.encodeWithSelector(VerbExecutor.SessionRevoked.selector, session.addr));
+        _callAccount(authority.addr, sessionExecution);
+
+        VerbExecutor.SessionPolicy memory policy = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(VerbExecutor.sessionPolicy, (session.addr))
+            ),
+            (VerbExecutor.SessionPolicy)
+        );
+
+        assertTrue(policy.exists);
+        assertTrue(policy.revoked);
+        assertEq(policy.nonce, 0);
+        assertEq(policy.spent, 0);
+        assertEq(target.callCount(), 0);
+        assertEq(target.received(), 0);
+    }
+
+    function test_SessionExecution_CumulativeLimitExceededDoesNotUpdateState() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("session-cumulative-owner");
+        Vm.Wallet memory session = vm.createWallet("session-cumulative-key");
+        TargetHarness target = new TargetHarness();
+
+        uint256 validAfter = block.timestamp;
+        uint256 validUntil = block.timestamp + 1 days;
+        uint256 maxPerTx = 1 ether;
+        uint256 maxCumulative = 1.5 ether;
+        bytes memory registrationData = abi.encodeCall(
+            VerbExecutor.registerSessionKey,
+            (
+                session.addr,
+                address(target),
+                TargetHarness.recordValue.selector,
+                validAfter,
+                validUntil,
+                maxPerTx,
+                maxCumulative
+            )
+        );
+
+        uint256 ownerNonce = _readNonce(authority.addr);
+        bytes32 ownerDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.authorizationDigest,
+                    (
+                        authority.addr,
+                        authority.addr,
+                        0,
+                        keccak256(registrationData),
+                        ownerNonce,
+                        validAfter,
+                        validUntil,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeAuthorized,
+                (
+                    authority.addr,
+                    authority.addr,
+                    0,
+                    registrationData,
+                    ownerNonce,
+                    validAfter,
+                    validUntil,
+                    block.chainid,
+                    _sign(authority.privateKey, ownerDigest)
+                )
+            )
+        );
+
+        uint256 firstValue = 1 ether;
+        bytes memory firstCallData = abi.encodeCall(TargetHarness.recordValue, (123));
+        uint256 firstNonce = 0;
+        bytes32 firstDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.sessionAuthorizationDigest,
+                    (
+                        authority.addr,
+                        session.addr,
+                        address(target),
+                        firstValue,
+                        keccak256(firstCallData),
+                        firstNonce,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeSessionAuthorized,
+                (
+                    authority.addr,
+                    session.addr,
+                    address(target),
+                    firstValue,
+                    firstCallData,
+                    firstNonce,
+                    block.chainid,
+                    _sign(session.privateKey, firstDigest)
+                )
+            )
+        );
+
+        uint256 secondValue = 0.6 ether;
+        bytes memory secondCallData = abi.encodeCall(TargetHarness.recordValue, (456));
+        uint256 secondNonce = 1;
+        bytes32 secondDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.sessionAuthorizationDigest,
+                    (
+                        authority.addr,
+                        session.addr,
+                        address(target),
+                        secondValue,
+                        keccak256(secondCallData),
+                        secondNonce,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                VerbExecutor.SessionCumulativeLimitExceeded.selector, secondValue, firstValue, maxCumulative
+            )
+        );
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeSessionAuthorized,
+                (
+                    authority.addr,
+                    session.addr,
+                    address(target),
+                    secondValue,
+                    secondCallData,
+                    secondNonce,
+                    block.chainid,
+                    _sign(session.privateKey, secondDigest)
+                )
+            )
+        );
+
+        VerbExecutor.SessionPolicy memory policy = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(VerbExecutor.sessionPolicy, (session.addr))
+            ),
+            (VerbExecutor.SessionPolicy)
+        );
+
+        assertEq(policy.nonce, 1);
+        assertEq(policy.spent, firstValue);
+        assertEq(target.callCount(), 1);
+        assertEq(target.received(), firstValue);
+        assertEq(target.lastValue(), 123);
+    }
+
+    function test_SessionExecution_PerTransactionLimitExceededDoesNotUpdateState() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("session-limit-owner");
+        Vm.Wallet memory session = vm.createWallet("session-limit-key");
+        TargetHarness target = new TargetHarness();
+
+        uint256 validAfter = block.timestamp;
+        uint256 validUntil = block.timestamp + 1 days;
+        uint256 maxPerTx = 1 ether;
+        uint256 maxCumulative = 2 ether;
+        bytes memory registrationData = abi.encodeCall(
+            VerbExecutor.registerSessionKey,
+            (
+                session.addr,
+                address(target),
+                TargetHarness.recordValue.selector,
+                validAfter,
+                validUntil,
+                maxPerTx,
+                maxCumulative
+            )
+        );
+
+        uint256 ownerNonce = _readNonce(authority.addr);
+        bytes32 ownerDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.authorizationDigest,
+                    (
+                        authority.addr,
+                        authority.addr,
+                        0,
+                        keccak256(registrationData),
+                        ownerNonce,
+                        validAfter,
+                        validUntil,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeAuthorized,
+                (
+                    authority.addr,
+                    authority.addr,
+                    0,
+                    registrationData,
+                    ownerNonce,
+                    validAfter,
+                    validUntil,
+                    block.chainid,
+                    _sign(authority.privateKey, ownerDigest)
+                )
+            )
+        );
+
+        uint256 value = 1.1 ether;
+        bytes memory callData = abi.encodeCall(TargetHarness.recordValue, (456));
+        uint256 sessionNonce = 0;
+        bytes32 sessionDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.sessionAuthorizationDigest,
+                    (
+                        authority.addr,
+                        session.addr,
+                        address(target),
+                        value,
+                        keccak256(callData),
+                        sessionNonce,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+
+        vm.expectRevert(
+            abi.encodeWithSelector(VerbExecutor.SessionPerTransactionLimitExceeded.selector, value, maxPerTx)
+        );
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeSessionAuthorized,
+                (
+                    authority.addr,
+                    session.addr,
+                    address(target),
+                    value,
+                    callData,
+                    sessionNonce,
+                    block.chainid,
+                    _sign(session.privateKey, sessionDigest)
+                )
+            )
+        );
+
+        VerbExecutor.SessionPolicy memory policy = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(VerbExecutor.sessionPolicy, (session.addr))
+            ),
+            (VerbExecutor.SessionPolicy)
+        );
+
+        assertEq(policy.nonce, 0);
+        assertEq(policy.spent, 0);
+        assertEq(target.callCount(), 0);
+        assertEq(target.received(), 0);
+        assertEq(address(target).balance, 0);
+    }
+
+    function test_SessionExecution_SessionKeyCannotManageItsOwnPolicy() public {
+        Vm.Wallet memory authority = _createDelegatedAuthority("session-self-management-owner");
+        Vm.Wallet memory session = vm.createWallet("session-self-management-key");
+
+        uint256 validAfter = block.timestamp;
+        uint256 validUntil = block.timestamp + 1 days;
+        uint256 maxPerTx = 1 ether;
+        uint256 maxCumulative = 2 ether;
+        bytes memory registrationData = abi.encodeCall(
+            VerbExecutor.registerSessionKey,
+            (
+                session.addr,
+                authority.addr,
+                VerbExecutor.revokeSessionKey.selector,
+                validAfter,
+                validUntil,
+                maxPerTx,
+                maxCumulative
+            )
+        );
+
+        uint256 ownerNonce = _readNonce(authority.addr);
+        bytes32 ownerDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.authorizationDigest,
+                    (
+                        authority.addr,
+                        authority.addr,
+                        0,
+                        keccak256(registrationData),
+                        ownerNonce,
+                        validAfter,
+                        validUntil,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeAuthorized,
+                (
+                    authority.addr,
+                    authority.addr,
+                    0,
+                    registrationData,
+                    ownerNonce,
+                    validAfter,
+                    validUntil,
+                    block.chainid,
+                    _sign(authority.privateKey, ownerDigest)
+                )
+            )
+        );
+
+        bytes memory callData = abi.encodeCall(VerbExecutor.revokeSessionKey, (session.addr));
+        uint256 sessionNonce = 0;
+        bytes32 sessionDigest = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(
+                    VerbExecutor.sessionAuthorizationDigest,
+                    (
+                        authority.addr,
+                        session.addr,
+                        authority.addr,
+                        0,
+                        keccak256(callData),
+                        sessionNonce,
+                        block.chainid
+                    )
+                )
+            ),
+            (bytes32)
+        );
+        bytes memory sessionSignature = _sign(session.privateKey, sessionDigest);
+
+        vm.expectRevert(VerbExecutor.SessionManagementCallNotAllowed.selector);
+        _callAccount(
+            authority.addr,
+            abi.encodeCall(
+                VerbExecutor.executeSessionAuthorized,
+                (
+                    authority.addr,
+                    session.addr,
+                    authority.addr,
+                    0,
+                    callData,
+                    sessionNonce,
+                    block.chainid,
+                    sessionSignature
+                )
+            )
+        );
+
+        VerbExecutor.SessionPolicy memory policy = abi.decode(
+            _callAccount(
+                authority.addr,
+                abi.encodeCall(VerbExecutor.sessionPolicy, (session.addr))
+            ),
+            (VerbExecutor.SessionPolicy)
+        );
+
+        assertTrue(policy.exists);
+        assertFalse(policy.revoked);
+        assertEq(policy.maxValuePerTransaction, maxPerTx);
+        assertEq(policy.maxCumulativeValue, maxCumulative);
+        assertEq(policy.nonce, 0);
+        assertEq(policy.spent, 0);
+    }
+
     function test_ArchitecturalDelegatecall_WritesAndReadsAuthorityStorage() public {
         _callAuthority(abi.encodeCall(StorageProbeExecutor.setValue, (123)));
 

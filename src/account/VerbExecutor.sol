@@ -6,6 +6,17 @@ import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
+interface IVerbSwapRouter {
+    function swapExactInput(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address recipient,
+        uint256 deadline
+    ) external;
+}
+
 /// @title VerbExecutor
 /// @notice EIP-7702 delegated account executor with OpenZeppelin EIP-712 verification.
 contract VerbExecutor is EIP712 {
@@ -15,6 +26,8 @@ contract VerbExecutor is EIP712 {
         0xb76b84b55c0081ead60cfe2f1f1e9959cc7c79aba64fe886ecffe6ece4e12fdd;
 
     bytes32 private constant SESSION_STORAGE_SLOT = keccak256("verb.storage.VerbExecutor.session.v1");
+
+    bytes32 private constant SWAP_EXECUTION_STORAGE_SLOT = keccak256("verb.storage.VerbExecutor.swap-execution.v1");
 
     bytes32 private constant AUTHORIZATION_TYPEHASH = keccak256(
         "Authorization(address account,address target,uint256 value,bytes32 calldataHash,uint256 nonce,uint256 validAfter,uint256 validUntil,uint256 chainId)"
@@ -28,7 +41,15 @@ contract VerbExecutor is EIP712 {
         "BatchAuthorization(address account,bytes32 batchHash,uint256 nonce,uint256 validAfter,uint256 validUntil,uint256 chainId)"
     );
 
+    bytes32 private constant SWAP_AUTHORIZATION_TYPEHASH = keccak256(
+        "SwapAuthorization(address account,address router,address tokenIn,address tokenOut,uint256 amountIn,uint256 amountOutMin,uint256 nonce,uint256 validAfter,uint256 validUntil,uint256 chainId)"
+    );
+
     uint256 public constant MAX_BATCH_CALLS = 10;
+
+    struct SwapExecutionStorage {
+        bool executing;
+    }
 
     struct BatchCall {
         address target;
@@ -93,6 +114,12 @@ contract VerbExecutor is EIP712 {
     error ERC20TransferCannotSendETH(uint256 value);
     error EmptyBatch();
     error BatchTooLarge(uint256 supplied, uint256 maximum);
+    error InvalidSwapRouter(address router);
+    error InvalidSwapToken(address token);
+    error IdenticalSwapTokens(address token);
+    error InvalidSwapAmounts(uint256 amountIn, uint256 amountOutMin);
+    error SwapReentrancy();
+    error SwapSlippageExceeded(uint256 amountOut, uint256 minimum);
 
     constructor() EIP712("Verb", "1") {}
 
@@ -135,6 +162,27 @@ contract VerbExecutor is EIP712 {
         uint256 chainId
     ) external view returns (bytes32) {
         return _batchAuthorizationDigest(account, calls, nonce, validAfter, validUntil, chainId);
+    }
+
+    function swapAuthorizationDigest(
+        address account,
+        address router,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 amountOutMin,
+        uint256 nonce,
+        uint256 validAfter,
+        uint256 validUntil,
+        uint256 chainId
+    ) external view returns (bytes32) {
+        if (account != address(this)) {
+            revert WrongAccount(account, address(this));
+        }
+
+        return _swapAuthorizationDigest(
+            account, router, tokenIn, tokenOut, amountIn, amountOutMin, nonce, validAfter, validUntil, chainId
+        );
     }
 
     function currentNonce() external view returns (uint256 nonce) {
@@ -409,6 +457,91 @@ contract VerbExecutor is EIP712 {
         return callResult;
     }
 
+    function executeSwapAuthorized(
+        address account,
+        address router,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 amountOutMin,
+        uint256 nonce,
+        uint256 validAfter,
+        uint256 validUntil,
+        uint256 chainId,
+        bytes calldata signature
+    ) external returns (uint256 amountOut) {
+        if (account != address(this)) {
+            revert WrongAccount(account, address(this));
+        }
+        if (router == address(0)) {
+            revert InvalidSwapRouter(router);
+        }
+        if (tokenIn == address(0)) {
+            revert InvalidSwapToken(tokenIn);
+        }
+        if (tokenOut == address(0)) {
+            revert InvalidSwapToken(tokenOut);
+        }
+        if (tokenIn == tokenOut) {
+            revert IdenticalSwapTokens(tokenIn);
+        }
+        if (amountIn == 0 || amountOutMin == 0) {
+            revert InvalidSwapAmounts(amountIn, amountOutMin);
+        }
+        if (validUntil < validAfter) {
+            revert InvalidTimeRange(validAfter, validUntil);
+        }
+        if (chainId != block.chainid) {
+            revert ChainIdMismatch(chainId, block.chainid);
+        }
+        if (block.timestamp < validAfter) {
+            revert AuthorizationNotYetValid(block.timestamp, validAfter);
+        }
+        if (block.timestamp > validUntil) {
+            revert AuthorizationExpired(block.timestamp, validUntil);
+        }
+
+        SwapExecutionStorage storage swapStorage = _swapExecutionStorage();
+        if (swapStorage.executing) {
+            revert SwapReentrancy();
+        }
+
+        uint256 expectedNonce = _currentNonce();
+        if (nonce != expectedNonce) {
+            revert NonceMismatch(nonce, expectedNonce);
+        }
+
+        bytes32 digest = _swapAuthorizationDigest(
+            account, router, tokenIn, tokenOut, amountIn, amountOutMin, nonce, validAfter, validUntil, chainId
+        );
+        (address recovered, ECDSA.RecoverError recoverError,) = ECDSA.tryRecover(digest, signature);
+        if (recoverError != ECDSA.RecoverError.NoError) {
+            revert InvalidSignature();
+        }
+        if (recovered != account) {
+            revert UnauthorizedSigner(recovered, account);
+        }
+
+        _incrementNonce(expectedNonce);
+        swapStorage.executing = true;
+
+        IERC20 inputToken = IERC20(tokenIn);
+        IERC20 outputToken = IERC20(tokenOut);
+        uint256 previousAllowance = inputToken.allowance(address(this), router);
+        uint256 outputBalanceBefore = outputToken.balanceOf(address(this));
+        inputToken.forceApprove(router, amountIn);
+        IVerbSwapRouter(router).swapExactInput(tokenIn, tokenOut, amountIn, amountOutMin, address(this), validUntil);
+        inputToken.forceApprove(router, previousAllowance);
+
+        uint256 outputBalanceAfter = outputToken.balanceOf(address(this));
+        amountOut = outputBalanceAfter > outputBalanceBefore ? outputBalanceAfter - outputBalanceBefore : 0;
+        if (amountOut < amountOutMin) {
+            revert SwapSlippageExceeded(amountOut, amountOutMin);
+        }
+
+        swapStorage.executing = false;
+    }
+
     function executeBatchAuthorized(
         address account,
         BatchCall[] calldata calls,
@@ -532,6 +665,36 @@ contract VerbExecutor is EIP712 {
         return _hashTypedDataV4(structHash);
     }
 
+    function _swapAuthorizationDigest(
+        address account,
+        address router,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 amountOutMin,
+        uint256 nonce,
+        uint256 validAfter,
+        uint256 validUntil,
+        uint256 chainId
+    ) private view returns (bytes32) {
+        bytes32 structHash = keccak256(
+            abi.encode(
+                SWAP_AUTHORIZATION_TYPEHASH,
+                account,
+                router,
+                tokenIn,
+                tokenOut,
+                amountIn,
+                amountOutMin,
+                nonce,
+                validAfter,
+                validUntil,
+                chainId
+            )
+        );
+        return _hashTypedDataV4(structHash);
+    }
+
     function _batchHash(BatchCall[] calldata calls) private pure returns (bytes32) {
         bytes32[] memory callHashes = new bytes32[](calls.length);
         for (uint256 i; i < calls.length; ++i) {
@@ -617,6 +780,13 @@ contract VerbExecutor is EIP712 {
         bytes32 slot = SESSION_STORAGE_SLOT;
         assembly ("memory-safe") {
             sessionStorage.slot := slot
+        }
+    }
+
+    function _swapExecutionStorage() private pure returns (SwapExecutionStorage storage swapStorage) {
+        bytes32 slot = SWAP_EXECUTION_STORAGE_SLOT;
+        assembly ("memory-safe") {
+            swapStorage.slot := slot
         }
     }
 

@@ -314,6 +314,23 @@ contract BatchExecutionTest is Test {
         assertEq(_readNonce(), 0);
     }
 
+    function test_EarlierSuccessfulCallRollsBackWhenLaterManagementCallFails() public {
+        BatchTarget target = new BatchTarget();
+        bytes memory invalidRegistration = _registrationCallData(address(0), address(target));
+        VerbExecutor.BatchCall[] memory calls = new VerbExecutor.BatchCall[](2);
+        calls[0] = _batchCall(address(target), 0, abi.encodeCall(BatchTarget.record, (42)));
+        calls[1] = _batchCall(authority.addr, 0, invalidRegistration);
+        bytes memory executionCall = _signedBatchCall(calls, 0);
+
+        vm.expectRevert(abi.encodeWithSelector(VerbExecutor.InvalidSessionKey.selector, address(0)));
+        _call(authority.addr, executionCall);
+
+        assertEq(target.callCount(), 0);
+        assertEq(target.orderLength(), 0);
+        assertFalse(_readPolicy(address(0)).exists);
+        assertEq(_readNonce(), 0);
+    }
+
     function test_LaterBatchFailureRollsBackSessionRegistrationAndNonce() public {
         BatchTarget successfulTarget = new BatchTarget();
         BatchTarget revertingTarget = new BatchTarget();

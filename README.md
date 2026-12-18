@@ -85,6 +85,20 @@ The registered target and selector are checked against the call; `calldataHash` 
 
 The PoC accounts only for the ETH `value` sent directly by a successful session-authorized target call. It does not account for transaction gas fees, indirect ETH effects, or ERC-20/token movements triggered by target calldata. It does not infer token spending from arbitrary calldata and does not provide ERC-20 spending limits. Session permissions are explicit; wildcard targets and selectors are not supported.
 
+## Stateful Invariants
+
+`test/account/SessionInvariant.t.sol` uses bounded, signed handler actions to check owner/session nonce monotonicity, session spending bounds, revocation and execution-policy enforcement, owner-only management, and rollback after failed owner, session, and batch executions. Foundry runs these invariants with 32 runs and depth 16. These tests are regression checks, not formal verification or a complete security audit.
+
+## Swap Authorization PoC
+
+`executeSwapAuthorized()` accepts an owner EIP-712 signature binding the delegated account, router, input/output tokens, input amount, minimum output, shared owner nonce, validity window, and chain ID. It calls the project-defined `IVerbSwapRouter.swapExactInput` interface; this does not imply integration with any particular DEX. The recipient is fixed to the delegated account, the router deadline is the signed `validUntil`, and the account checks the actual output-token balance increase against the signed minimum. The input-token allowance is temporarily set to the signed amount and the prior allowance is restored afterward.
+
+The swap tests use local mock tokens and a mock router only. The signed `amountIn` caps the temporary allowance; a router may consume less and still succeed if the output balance increase meets `amountOutMin`. Positive rebases during the router call also contribute to that balance increase, while negative rebases reduce it. The owner must trust the signed router and token contracts; balance-based checks cannot make a malicious token truthful, quote prices, or guarantee execution quality beyond the signed minimum. No live router address, deployment, or transaction is included.
+
+## Relayer and Sponsorship PoC
+
+Owner-signed execution remains permissionless: a relayer can submit the signed operation, while its signed `value` is transferred from the delegated account. `test/account/RelayerSponsorship.t.sol` demonstrates this separation locally. Foundry unit tests do not charge transaction gas to the relayer, so they do not prove gas reimbursement or real network sponsorship. The repository has no production relayer service, paymaster, reimbursement policy, or inclusion guarantee.
+
 ## Technology Stack
 
 | Technology | Purpose |
@@ -107,8 +121,11 @@ verb-smart-contracts/
 ├── test/
 │   ├── account/
 │   │   ├── DelegatedAccount.t.sol
+│   │   ├── SessionInvariant.t.sol
 │   │   ├── SessionKey.t.sol
 │   │   ├── Reentrancy.t.sol
+│   │   ├── RelayerSponsorship.t.sol
+│   │   ├── SwapAuthorization.t.sol
 │   │   └── TokenExecution.t.sol
 │   └── Counter.t.sol
 ├── script/
@@ -211,15 +228,21 @@ The current test suite validates:
 - Session ERC-20 approval rejection, existing-allowance use through `transferFrom`, and the limits of direct ETH spending accounting.
 - Day 26 advanced session-key security boundaries: inclusive `validAfter` / `validUntil` behavior, exact per-transaction and remaining-cumulative ETH limits, malformed signatures, cross-account authorization isolation, nonce replay fuzzing, and bounded cumulative-spending fuzzing.
 - Day 28 session signature hardening for high-`s` malleability, invalid recovery values and malformed lengths; target/selector and malformed calldata behavior; cumulative limits during callbacks; and rollback when a successful nested execution is followed by an outer revert.
+- Stateful session and batch invariants using bounded authorized and failing actions.
+- Day 27 signed swap binding, exact temporary approvals, actual-output slippage enforcement, expiry, chain separation, replay rejection, router failure rollback, and reentrancy rejection, all with local mocks.
+- Day 28 local relayer submission demonstrating that operation value comes from the delegated account; network gas sponsorship is not simulated.
 
-**Current test status:** 132 tests passed, 0 failed, 0 skipped.
+**Current test status:** 156 tests passed, 0 failed, 0 skipped.
 
-### Test Organization for Upcoming Work
+### Test Organization
 
 - `test/account/DelegatedAccount.t.sol` currently covers delegated execution and EIP-712 owner authorization, including nonce, chain, and validity checks. Keep that coverage rather than duplicating it in a new authorization or nonce suite; split it only if it becomes difficult to navigate.
 - `test/account/SessionKey.t.sol` owns session registration, execution permissions, revocation, per-session nonces, and the existing ETH spending-limit tests.
+- `test/account/SessionInvariant.t.sol` checks stateful session and batch invariants.
 - `test/account/Reentrancy.t.sol` covers callback behavior and nested authorized execution.
 - `test/account/TokenExecution.t.sol` covers the single-call ETH and ERC-20 transfer paths.
+- `test/account/SwapAuthorization.t.sol` covers the isolated signed swap flow with local mocks.
+- `test/account/RelayerSponsorship.t.sol` documents the limits of the local relayer sponsorship proof of concept.
 - `test/account/BatchExecution.t.sol` covers owner-authorized batch hashing, ordered execution, atomic rollback, and callback behavior.
 - If account-wide spending limits are added separately from session limits, use a dedicated `SpendingLimits.t.sol`; do not duplicate the current session-limit cases.
 - Keep shared account signing/delegation helpers in reusable test bases or harnesses rather than adding parallel copies.
@@ -227,6 +250,8 @@ The current test suite validates:
 ## Security Considerations
 
 **Proof of concept only — not production-ready.** Focused tests now cover reentrant callbacks, nonce handling, nested authorized execution, failed-call rollback, and permissionless relaying. Separately signed next-nonce authorizations may execute during callbacks. Session-key ETH limits account only for direct ETH value sent by successful session-authorized calls; they do not constrain indirect effects or ERC-20 movements. Arbitrary target behavior and relayer ordering and liveness remain risks.
+
+`SECURITY_THREAT_MODEL.md` is a historical assessment that predates the session, batch, token, invariant, swap, and relayer PoC additions; its implementation-status statements do not describe the complete current codebase. This README summarizes the current PoC boundaries but is not a full security audit.
 
 
 - Authorization is bound to the account, target, value, calldata hash, nonce, validity window, and chain ID.
