@@ -97,7 +97,7 @@ contract AllowanceTokenHarness {
         balanceOf[account] += amount;
     }
 
-    function approve(address spender, uint256 amount) external returns (bool) {
+    function approve(address spender, uint256 amount) external virtual returns (bool) {
         allowance[msg.sender][spender] = amount;
         return true;
     }
@@ -107,7 +107,12 @@ contract AllowanceTokenHarness {
         return true;
     }
 
-    function transferFrom(address account, address recipient, uint256 amount) external returns (bool) {
+    function transferFrom(address account, address recipient, uint256 amount) external virtual returns (bool) {
+        _transferFrom(account, recipient, amount);
+        return true;
+    }
+
+    function _transferFrom(address account, address recipient, uint256 amount) internal {
         uint256 currentAllowance = allowance[account][msg.sender];
         if (currentAllowance < amount) {
             revert InsufficientAllowance(account, msg.sender, currentAllowance, amount);
@@ -116,10 +121,96 @@ contract AllowanceTokenHarness {
             allowance[account][msg.sender] = currentAllowance - amount;
         }
         _transfer(account, recipient, amount);
+    }
+
+    function _transfer(address account, address recipient, uint256 amount) internal {
+        uint256 balance = balanceOf[account];
+        if (balance < amount) {
+            revert InsufficientBalance(account, balance, amount);
+        }
+        balanceOf[account] = balance - amount;
+        balanceOf[recipient] += amount;
+    }
+}
+
+contract FalseReturnApprovalTokenHarness is AllowanceTokenHarness {
+    function approve(address spender, uint256 amount) external override returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        return false;
+    }
+}
+
+contract NoReturnApprovalTokenHarness {
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function approve(address spender, uint256 amount) external {
+        allowance[msg.sender][spender] = amount;
+    }
+}
+
+contract RevertingApprovalTokenHarness is AllowanceTokenHarness {
+    error ApprovalRejected();
+
+    function approve(address, uint256) external pure override returns (bool) {
+        revert ApprovalRejected();
+    }
+}
+
+contract ZeroFirstApprovalTokenHarness is AllowanceTokenHarness {
+    error MustResetAllowance();
+
+    function approve(address spender, uint256 amount) external override returns (bool) {
+        if (allowance[msg.sender][spender] != 0 && amount != 0) {
+            revert MustResetAllowance();
+        }
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+}
+
+contract FalseReturnTransferFromTokenHarness is AllowanceTokenHarness {
+    function transferFrom(address account, address recipient, uint256 amount) external override returns (bool) {
+        _transferFrom(account, recipient, amount);
+        return false;
+    }
+}
+
+contract RevertingTransferFromTokenHarness is AllowanceTokenHarness {
+    error TransferFromRejected();
+
+    uint256 public transferFromAttempts;
+
+    function transferFrom(address, address, uint256) external override returns (bool) {
+        transferFromAttempts++;
+        revert TransferFromRejected();
+    }
+}
+
+contract NoReturnTransferFromTokenHarness {
+    error InsufficientBalance(address account, uint256 balance, uint256 amount);
+    error InsufficientAllowance(address account, address spender, uint256 allowance, uint256 amount);
+
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function mint(address account, uint256 amount) external {
+        balanceOf[account] += amount;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
         return true;
     }
 
-    function _transfer(address account, address recipient, uint256 amount) private {
+    function transferFrom(address account, address recipient, uint256 amount) external {
+        uint256 currentAllowance = allowance[account][msg.sender];
+        if (currentAllowance < amount) {
+            revert InsufficientAllowance(account, msg.sender, currentAllowance, amount);
+        }
+        if (currentAllowance != type(uint256).max) {
+            allowance[account][msg.sender] = currentAllowance - amount;
+        }
+
         uint256 balance = balanceOf[account];
         if (balance < amount) {
             revert InsufficientBalance(account, balance, amount);
@@ -243,8 +334,280 @@ contract TokenExecutionTest is Test {
             abi.encodeWithSelector(BalanceTokenHarness.InsufficientBalance.selector, authority.addr, 0, amount)
         );
         _call(authority.addr, executionCall);
-
+        assertEq(token.balanceOf(authority.addr), 0);
         assertEq(token.balanceOf(address(0xBEEF)), 0);
+        assertEq(_readNonce(), 0);
+    }
+
+    function test_ERC20ApprovalAcceptsTrueReturn() public {
+        AllowanceTokenHarness token = new AllowanceTokenHarness();
+        address spender = address(0xCAFE);
+        bytes memory returnData = _execute(address(token), 0, abi.encodeCall(IERC20.approve, (spender, 45)), 0);
+
+        assertTrue(abi.decode(returnData, (bool)));
+        assertEq(token.allowance(authority.addr, spender), 45);
+        assertEq(token.balanceOf(authority.addr), 0);
+        assertEq(_readNonce(), 1);
+    }
+
+    function test_ERC20ApprovalRejectsFalseReturnAndRollsBackStateAndNonce() public {
+        FalseReturnApprovalTokenHarness token = new FalseReturnApprovalTokenHarness();
+        address spender = address(0xCAFE);
+        bytes memory data = abi.encodeCall(IERC20.approve, (spender, 45));
+        bytes memory executionCall = _signedExecutionCall(address(token), 0, data, 0);
+
+        vm.expectRevert(abi.encodeWithSelector(SafeERC20.SafeERC20FailedOperation.selector, address(token)));
+        _call(authority.addr, executionCall);
+
+        assertEq(token.allowance(authority.addr, spender), 0);
+        assertEq(token.balanceOf(authority.addr), 0);
+        assertEq(_readNonce(), 0);
+    }
+
+    function test_ERC20ApprovalAcceptsNoReturnData() public {
+        NoReturnApprovalTokenHarness token = new NoReturnApprovalTokenHarness();
+        address spender = address(0xCAFE);
+        bytes memory returnData = _execute(address(token), 0, abi.encodeCall(IERC20.approve, (spender, 45)), 0);
+
+        assertTrue(abi.decode(returnData, (bool)));
+        assertEq(token.allowance(authority.addr, spender), 45);
+        assertEq(_readNonce(), 1);
+    }
+
+    function test_ERC20ApprovalRevertBubblesAndRollsBackNonce() public {
+        RevertingApprovalTokenHarness token = new RevertingApprovalTokenHarness();
+        address spender = address(0xCAFE);
+        bytes memory data = abi.encodeCall(IERC20.approve, (spender, 45));
+        bytes memory executionCall = _signedExecutionCall(address(token), 0, data, 0);
+
+        vm.expectRevert(RevertingApprovalTokenHarness.ApprovalRejected.selector);
+        _call(authority.addr, executionCall);
+
+        assertEq(token.allowance(authority.addr, spender), 0);
+        assertEq(token.balanceOf(authority.addr), 0);
+        assertEq(_readNonce(), 0);
+    }
+
+    function test_ERC20ApprovalSupportsZeroFirstAllowanceUpdates() public {
+        ZeroFirstApprovalTokenHarness token = new ZeroFirstApprovalTokenHarness();
+        address spender = address(0xCAFE);
+        vm.prank(authority.addr);
+        assertTrue(token.approve(spender, 10));
+
+        bytes memory returnData = _execute(address(token), 0, abi.encodeCall(IERC20.approve, (spender, 45)), 0);
+
+        assertTrue(abi.decode(returnData, (bool)));
+        assertEq(token.allowance(authority.addr, spender), 45);
+        assertEq(token.balanceOf(authority.addr), 0);
+        assertEq(_readNonce(), 1);
+    }
+
+    function test_ERC20TransferFromAcceptsTrueReturn() public {
+        AllowanceTokenHarness token = new AllowanceTokenHarness();
+        Vm.Wallet memory tokenOwner = vm.createWallet("owner-transfer-from-token-owner");
+        address recipient = address(0xBEEF);
+        token.mint(tokenOwner.addr, 80);
+        vm.prank(tokenOwner.addr);
+        assertTrue(token.approve(authority.addr, 60));
+
+        bytes memory returnData =
+            _execute(address(token), 0, abi.encodeCall(IERC20.transferFrom, (tokenOwner.addr, recipient, 35)), 0);
+
+        assertTrue(abi.decode(returnData, (bool)));
+        assertEq(token.balanceOf(tokenOwner.addr), 45);
+        assertEq(token.balanceOf(recipient), 35);
+        assertEq(token.allowance(tokenOwner.addr, authority.addr), 25);
+        assertEq(_readNonce(), 1);
+    }
+
+    function test_ERC20TransferFromRejectsFalseReturnAndRollsBackStateAndNonce() public {
+        FalseReturnTransferFromTokenHarness token = new FalseReturnTransferFromTokenHarness();
+        Vm.Wallet memory tokenOwner = vm.createWallet("false-transfer-from-token-owner");
+        address recipient = address(0xBEEF);
+        token.mint(tokenOwner.addr, 80);
+        vm.prank(tokenOwner.addr);
+        assertTrue(token.approve(authority.addr, 60));
+        bytes memory data = abi.encodeCall(IERC20.transferFrom, (tokenOwner.addr, recipient, 35));
+        bytes memory executionCall = _signedExecutionCall(address(token), 0, data, 0);
+
+        vm.expectRevert(abi.encodeWithSelector(SafeERC20.SafeERC20FailedOperation.selector, address(token)));
+        _call(authority.addr, executionCall);
+
+        assertEq(token.balanceOf(tokenOwner.addr), 80);
+        assertEq(token.balanceOf(recipient), 0);
+        assertEq(token.allowance(tokenOwner.addr, authority.addr), 60);
+        assertEq(_readNonce(), 0);
+    }
+
+    function test_ERC20TransferFromAcceptsNoReturnData() public {
+        NoReturnTransferFromTokenHarness token = new NoReturnTransferFromTokenHarness();
+        Vm.Wallet memory tokenOwner = vm.createWallet("no-return-transfer-from-token-owner");
+        address recipient = address(0xBEEF);
+        token.mint(tokenOwner.addr, 80);
+        vm.prank(tokenOwner.addr);
+        assertTrue(token.approve(authority.addr, 60));
+
+        bytes memory returnData =
+            _execute(address(token), 0, abi.encodeCall(IERC20.transferFrom, (tokenOwner.addr, recipient, 35)), 0);
+
+        assertTrue(abi.decode(returnData, (bool)));
+        assertEq(token.balanceOf(tokenOwner.addr), 45);
+        assertEq(token.balanceOf(recipient), 35);
+        assertEq(token.allowance(tokenOwner.addr, authority.addr), 25);
+        assertEq(_readNonce(), 1);
+    }
+
+    function test_ERC20TransferFromRevertBubblesAndRollsBackStateAndNonce() public {
+        RevertingTransferFromTokenHarness token = new RevertingTransferFromTokenHarness();
+        Vm.Wallet memory tokenOwner = vm.createWallet("reverting-transfer-from-token-owner");
+        address recipient = address(0xBEEF);
+        token.mint(tokenOwner.addr, 80);
+        vm.prank(tokenOwner.addr);
+        assertTrue(token.approve(authority.addr, 60));
+        bytes memory data = abi.encodeCall(IERC20.transferFrom, (tokenOwner.addr, recipient, 35));
+        bytes memory executionCall = _signedExecutionCall(address(token), 0, data, 0);
+
+        vm.expectRevert(RevertingTransferFromTokenHarness.TransferFromRejected.selector);
+        _call(authority.addr, executionCall);
+
+        assertEq(token.transferFromAttempts(), 0);
+        assertEq(token.balanceOf(tokenOwner.addr), 80);
+        assertEq(token.balanceOf(recipient), 0);
+        assertEq(token.allowance(tokenOwner.addr, authority.addr), 60);
+        assertEq(_readNonce(), 0);
+    }
+
+    function test_ERC20TransferFromInsufficientAllowancePreservesBalancesAndNonce() public {
+        AllowanceTokenHarness token = new AllowanceTokenHarness();
+        Vm.Wallet memory tokenOwner = vm.createWallet("insufficient-transfer-from-allowance-owner");
+        address recipient = address(0xBEEF);
+        token.mint(tokenOwner.addr, 80);
+        bytes memory data = abi.encodeCall(IERC20.transferFrom, (tokenOwner.addr, recipient, 35));
+        bytes memory executionCall = _signedExecutionCall(address(token), 0, data, 0);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                AllowanceTokenHarness.InsufficientAllowance.selector, tokenOwner.addr, authority.addr, 0, 35
+            )
+        );
+        _call(authority.addr, executionCall);
+
+        assertEq(token.balanceOf(tokenOwner.addr), 80);
+        assertEq(token.balanceOf(recipient), 0);
+        assertEq(token.allowance(tokenOwner.addr, authority.addr), 0);
+        assertEq(_readNonce(), 0);
+    }
+
+    function test_ERC20TransferFromInsufficientBalanceRollsBackAllowanceAndNonce() public {
+        AllowanceTokenHarness token = new AllowanceTokenHarness();
+        Vm.Wallet memory tokenOwner = vm.createWallet("insufficient-transfer-from-balance-owner");
+        address recipient = address(0xBEEF);
+        token.mint(tokenOwner.addr, 5);
+        vm.prank(tokenOwner.addr);
+        assertTrue(token.approve(authority.addr, 60));
+        bytes memory data = abi.encodeCall(IERC20.transferFrom, (tokenOwner.addr, recipient, 35));
+        bytes memory executionCall = _signedExecutionCall(address(token), 0, data, 0);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(AllowanceTokenHarness.InsufficientBalance.selector, tokenOwner.addr, 5, 35)
+        );
+        _call(authority.addr, executionCall);
+
+        assertEq(token.balanceOf(tokenOwner.addr), 5);
+        assertEq(token.balanceOf(recipient), 0);
+        assertEq(token.allowance(tokenOwner.addr, authority.addr), 60);
+        assertEq(_readNonce(), 0);
+    }
+
+    function test_ERC20ApproveAndTransferFromRejectNoCodeTargets() public {
+        AllowanceTokenHarness token = new AllowanceTokenHarness();
+        Vm.Wallet memory tokenOwner = vm.createWallet("no-code-target-token-owner");
+        address recipient = address(0xBEEF);
+        address noCodeTarget = address(0xDEAD);
+        token.mint(authority.addr, 10);
+        token.mint(tokenOwner.addr, 20);
+        vm.prank(tokenOwner.addr);
+        assertTrue(token.approve(authority.addr, 15));
+        bytes memory approveExecution =
+            _signedExecutionCall(noCodeTarget, 0, abi.encodeCall(IERC20.approve, (recipient, 5)), 0);
+        bytes memory transferFromExecution = _signedExecutionCall(
+            noCodeTarget, 0, abi.encodeCall(IERC20.transferFrom, (tokenOwner.addr, recipient, 5)), 0
+        );
+        bytes memory transferExecution =
+            _signedExecutionCall(noCodeTarget, 0, abi.encodeCall(IERC20.transfer, (recipient, 5)), 0);
+
+        vm.expectRevert(abi.encodeWithSelector(SafeERC20.SafeERC20FailedOperation.selector, noCodeTarget));
+        _call(authority.addr, transferExecution);
+
+        vm.expectRevert(abi.encodeWithSelector(VerbExecutor.InvalidERC20Token.selector, noCodeTarget));
+        _call(authority.addr, approveExecution);
+
+        vm.expectRevert(abi.encodeWithSelector(VerbExecutor.InvalidERC20Token.selector, noCodeTarget));
+        _call(authority.addr, transferFromExecution);
+
+        assertEq(token.balanceOf(authority.addr), 10);
+        assertEq(token.balanceOf(tokenOwner.addr), 20);
+        assertEq(token.balanceOf(recipient), 0);
+        assertEq(token.allowance(authority.addr, recipient), 0);
+        assertEq(token.allowance(tokenOwner.addr, authority.addr), 15);
+        assertEq(_readNonce(), 0);
+    }
+
+    function test_ERC20ApproveAndTransferFromRejectMalformedCalldata() public {
+        AllowanceTokenHarness token = new AllowanceTokenHarness();
+        Vm.Wallet memory tokenOwner = vm.createWallet("malformed-token-calldata-owner");
+        address spender = address(0xCAFE);
+        address recipient = address(0xBEEF);
+        token.mint(authority.addr, 10);
+        token.mint(tokenOwner.addr, 20);
+        vm.prank(tokenOwner.addr);
+        assertTrue(token.approve(authority.addr, 15));
+        bytes memory malformedApprove = abi.encodePacked(abi.encodeCall(IERC20.approve, (spender, 5)), hex"00");
+        bytes memory malformedTransferFrom =
+            abi.encodePacked(abi.encodeCall(IERC20.transferFrom, (tokenOwner.addr, recipient, 5)), hex"00");
+        bytes memory approveExecution = _signedExecutionCall(address(token), 0, malformedApprove, 0);
+        bytes memory transferFromExecution = _signedExecutionCall(address(token), 0, malformedTransferFrom, 0);
+
+        vm.expectRevert(VerbExecutor.InvalidERC20ApproveCalldata.selector);
+        _call(authority.addr, approveExecution);
+
+        vm.expectRevert(VerbExecutor.InvalidERC20TransferFromCalldata.selector);
+        _call(authority.addr, transferFromExecution);
+
+        assertEq(token.balanceOf(authority.addr), 10);
+        assertEq(token.balanceOf(tokenOwner.addr), 20);
+        assertEq(token.balanceOf(recipient), 0);
+        assertEq(token.allowance(authority.addr, spender), 0);
+        assertEq(token.allowance(tokenOwner.addr, authority.addr), 15);
+        assertEq(_readNonce(), 0);
+    }
+
+    function test_ERC20ApproveAndTransferFromRejectNonZeroETHValue() public {
+        AllowanceTokenHarness token = new AllowanceTokenHarness();
+        Vm.Wallet memory tokenOwner = vm.createWallet("nonzero-value-token-owner");
+        address spender = address(0xCAFE);
+        address recipient = address(0xBEEF);
+        token.mint(authority.addr, 10);
+        token.mint(tokenOwner.addr, 20);
+        vm.prank(tokenOwner.addr);
+        assertTrue(token.approve(authority.addr, 15));
+        bytes memory approveExecution =
+            _signedExecutionCall(address(token), 1, abi.encodeCall(IERC20.approve, (spender, 5)), 0);
+        bytes memory transferFromExecution = _signedExecutionCall(
+            address(token), 1, abi.encodeCall(IERC20.transferFrom, (tokenOwner.addr, recipient, 5)), 0
+        );
+
+        vm.expectRevert(abi.encodeWithSelector(VerbExecutor.ERC20ApproveCannotSendETH.selector, 1));
+        _call(authority.addr, approveExecution);
+
+        vm.expectRevert(abi.encodeWithSelector(VerbExecutor.ERC20TransferFromCannotSendETH.selector, 1));
+        _call(authority.addr, transferFromExecution);
+
+        assertEq(token.balanceOf(authority.addr), 10);
+        assertEq(token.balanceOf(tokenOwner.addr), 20);
+        assertEq(token.balanceOf(recipient), 0);
+        assertEq(token.allowance(authority.addr, spender), 0);
+        assertEq(token.allowance(tokenOwner.addr, authority.addr), 15);
         assertEq(_readNonce(), 0);
     }
 
@@ -462,7 +825,7 @@ contract TokenExecutionTest is Test {
         assertEq(_readNonce(), 2);
     }
 
-    function test_SessionTransferFromCanUseAnExistingAllowanceToTheDelegatedAccount() public {
+    function test_SessionTransferFromIsRejectedWithoutConsumingState() public {
         AllowanceTokenHarness token = new AllowanceTokenHarness();
         Vm.Wallet memory sessionKey = vm.createWallet("transfer-from-session");
         Vm.Wallet memory tokenOwner = vm.createWallet("transfer-from-token-owner");
@@ -474,14 +837,17 @@ contract TokenExecutionTest is Test {
 
         bytes memory transferFromData =
             abi.encodeCall(AllowanceTokenHarness.transferFrom, (tokenOwner.addr, recipient, 45));
-        _call(authority.addr, _sessionExecutionCall(sessionKey, address(token), 0, transferFromData, 0));
+        bytes memory sessionCall = _sessionExecutionCall(sessionKey, address(token), 0, transferFromData, 0);
+
+        vm.expectRevert(VerbExecutor.SessionERC20TransferFromUnsupported.selector);
+        _call(authority.addr, sessionCall);
 
         VerbExecutor.SessionPolicy memory policy = _readSessionPolicy(sessionKey.addr);
-        assertEq(policy.nonce, 1);
+        assertEq(policy.nonce, 0);
         assertEq(policy.spent, 0);
-        assertEq(token.balanceOf(tokenOwner.addr), 45);
-        assertEq(token.balanceOf(recipient), 45);
-        assertEq(token.allowance(tokenOwner.addr, authority.addr), 25);
+        assertEq(token.balanceOf(tokenOwner.addr), 90);
+        assertEq(token.balanceOf(recipient), 0);
+        assertEq(token.allowance(tokenOwner.addr, authority.addr), 70);
         assertEq(_readNonce(), 1);
     }
 

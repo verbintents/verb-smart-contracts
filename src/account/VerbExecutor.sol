@@ -108,10 +108,16 @@ contract VerbExecutor is EIP712 {
     error SessionNonceExhausted();
     error SessionERC20TransferUnsupported();
     error SessionERC20ApprovalUnsupported();
+    error SessionERC20TransferFromUnsupported();
     error SessionCumulativeLimitBelowSpent(uint256 supplied, uint256 spent);
     error ManagementAuthorizationNotConsumed();
     error InvalidERC20TransferCalldata();
+    error InvalidERC20ApproveCalldata();
+    error InvalidERC20TransferFromCalldata();
+    error InvalidERC20Token(address token);
     error ERC20TransferCannotSendETH(uint256 value);
+    error ERC20ApproveCannotSendETH(uint256 value);
+    error ERC20TransferFromCannotSendETH(uint256 value);
     error EmptyBatch();
     error BatchTooLarge(uint256 supplied, uint256 maximum);
     error InvalidSwapRouter(address router);
@@ -346,6 +352,9 @@ contract VerbExecutor is EIP712 {
         }
         if (selector == IERC20.approve.selector) {
             revert SessionERC20ApprovalUnsupported();
+        }
+        if (selector == IERC20.transferFrom.selector) {
+            revert SessionERC20TransferFromUnsupported();
         }
         if (
             target == address(this)
@@ -619,7 +628,7 @@ contract VerbExecutor is EIP712 {
         private
         returns (bytes memory callResult)
     {
-        // Never treat a successful low-level call as a successful ERC-20 transfer without checking its return value.
+        // Never treat a successful low-level call as a successful ERC-20 operation without checking its return value.
         if (data.length >= 4) {
             bytes4 selector;
             assembly ("memory-safe") {
@@ -636,6 +645,38 @@ contract VerbExecutor is EIP712 {
 
                 (address recipient, uint256 amount) = abi.decode(data[4:], (address, uint256));
                 IERC20(target).safeTransfer(recipient, amount);
+                return abi.encode(true);
+            }
+
+            if (selector == IERC20.approve.selector) {
+                if (data.length != 68) {
+                    revert InvalidERC20ApproveCalldata();
+                }
+                if (value != 0) {
+                    revert ERC20ApproveCannotSendETH(value);
+                }
+                if (target.code.length == 0) {
+                    revert InvalidERC20Token(target);
+                }
+
+                (address spender, uint256 amount) = abi.decode(data[4:], (address, uint256));
+                IERC20(target).forceApprove(spender, amount);
+                return abi.encode(true);
+            }
+
+            if (selector == IERC20.transferFrom.selector) {
+                if (data.length != 100) {
+                    revert InvalidERC20TransferFromCalldata();
+                }
+                if (value != 0) {
+                    revert ERC20TransferFromCannotSendETH(value);
+                }
+                if (target.code.length == 0) {
+                    revert InvalidERC20Token(target);
+                }
+
+                (address from, address recipient, uint256 amount) = abi.decode(data[4:], (address, address, uint256));
+                IERC20(target).safeTransferFrom(from, recipient, amount);
                 return abi.encode(true);
             }
         }
